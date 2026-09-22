@@ -76,6 +76,12 @@ class Scalar(IdentifiedType):
   def __hash__(self):
     return hash(self._name)
 
+  def __deepcopy__(self, memo):
+    # A scalar names an argument of the kernel, as a tensor does: a copy of the
+    # statements keeps it, as IndexedTensor.__deepcopy__ keeps the tensor.
+    # Scalars compare by identity, so copies would be told apart from it.
+    return self
+
 class Tensor(IdentifiedType):
   def __init__(self,
                name,

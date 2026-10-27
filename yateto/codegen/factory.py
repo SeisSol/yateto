@@ -1031,7 +1031,12 @@ class ExportFactory(KernelFactory):
 
     if isinstance(ml, DenseMemoryLayout):
       shape = list(ml.shape())
-      shapeXt = [max(rng.stop - rng.start, shp) for rng, shp in zip(ml.bbox(), shape)]
+      # An aligned layout widens its box to whole vectors, at its start as
+      # much as at its end: an intermediate whose entries begin inside a
+      # column starts its box below them, and the box can end past the last
+      # row of the tensor. The shape stated reaches to the end of the box,
+      # which is where the storage ends.
+      shapeXt = [max(rng.stop, shp) for rng, shp in zip(ml.bbox(), shape)]
       storage = {
         'shape': self._ints(shapeXt),
         'type': 'bbox',

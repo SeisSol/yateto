@@ -1034,3 +1034,66 @@ class TestOfferingsAcrossVariants:
                                lambda name, described: name == 'A')
         assert open(os.path.join(plain, 'pool.h')).read() \
             != open(os.path.join(offered, 'pool.h')).read()
+
+
+class TestStorageCoversItsBox:
+    """The shape a tensor states covers the box its storage spans.
+
+    An aligned layout widens its box to whole vectors, at its start as well as
+    at its end. An intermediate whose entries begin inside a column -- here the
+    product of `I` and `A` in the rows the later columns of `F` pick -- starts
+    its box below them, and the box can end past the last row of the tensor.
+    An exporter checks the box against the shape, so the shape has to reach to
+    the end of the box, not just be as long as it. The cost estimator of fused
+    GEMMs, which TensorForge asks for, is the one that forms that product
+    first.
+    """
+
+    ROWS, COLS, PICKED = 20, 9, 10
+
+    @pytest.fixture(autouse=True)
+    def aligned(self):
+        from yateto.memory import MemoryLayout
+        arch = useArchitectureIdentifiedBy('dhsw', 'dsm_86', 'cuda')
+        previous = MemoryLayout.DEFAULT_ALIGNMENT_ARCH
+        MemoryLayout.setAlignmentArch(arch)
+        yield arch
+        MemoryLayout.DEFAULT_ALIGNMENT_ARCH = previous
+
+    def _described(self, arch):
+        from yateto.ast.cost import FusedGemmsBoundingBoxCostEstimator
+
+        rng = np.random.default_rng(0)
+        picks = np.zeros((self.PICKED, self.ROWS))
+        picks[:, self.ROWS - self.PICKED:] = rng.uniform(1.0, 2.0, (self.PICKED, self.PICKED))
+        lift = rng.uniform(1.0, 2.0, (self.ROWS, self.PICKED))
+        I = Tensor('I', (self.ROWS, self.COLS), alignStride=True)
+        A = Tensor('A', (self.COLS, self.COLS))
+        F = Tensor('F', picks.shape, picks, alignStride=True)
+        L = Tensor('L', lift.shape, lift, alignStride=True)
+        Q = Tensor('Q', (self.ROWS, self.COLS), alignStride=True)
+
+        collector = {}
+
+        def make(a, attrs=None):
+            collector['it'] = Collector(a, attrs)
+            return collector['it']
+
+        generator = Generator(arch)
+        generator.add('k', Q['kp'] <= Q['kp'] + L['kl'] * F['lm'] * I['mq'] * A['qp'],
+                      target='gpu')
+        with tempfile.TemporaryDirectory() as out:
+            generator.generate(out, gemm_cfg=GeneratorCollection([]),
+                               routine_exporters={'gpu': make},
+                               cost_estimator=FusedGemmsBoundingBoxCostEstimator)
+        return [t for t in collector['it'].tensors if t['storage']['type'] == 'bbox']
+
+    def test_a_box_starting_inside_an_intermediate_is_within_its_shape(self, aligned):
+        boxes = self._described(aligned)
+        shifted = [t for t in boxes
+                   if t['flags']['temporary'] and t['storage']['start'][0] > 0]
+        assert shifted, 'no intermediate of the kernel has a box that starts inside it'
+        for t in boxes:
+            storage = t['storage']
+            ends = [start + size for start, size in zip(storage['start'], storage['sizes'])]
+            assert all(end <= extent for end, extent in zip(ends, storage['shape'])), t['name']

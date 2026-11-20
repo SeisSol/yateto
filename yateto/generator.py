@@ -1,3 +1,4 @@
+import collections
 import copy
 import itertools
 import re
@@ -405,6 +406,100 @@ class Generator(object):
     partlist = namespace.upper().split('::') + [fileBaseName.upper(), self.HEADER_GUARD_SUFFIX]
     return '_'.join(partlist)
 
+  def _planDeviceFormats(self, tensors, families, routine_exporters, gemm_cfg, namespace):
+    """The plan pass: one device format for every tensor whose caller takes one
+    (`format: 'device'`), decided before a kernel is written.
+
+    Every device kernel that reads or writes such a tensor is handed to its
+    exporter, which says what it offers (`planKernel`): per format kind a cost
+    relative to `element` (1.0, the memory layout, which every kernel can
+    read). A kernel without an exporter offers nothing but `element`. The
+    format chosen is the kind every kernel offers with the least total cost,
+    `element` on a tie; the kernels offering it must state the same
+    parameters. A family whose members take the `members` kind holds them in
+    one run; if one member stays `element`, so does the family. Returns
+    {tensor name: kind}; the tensors' device layouts are set.
+    """
+    offerable = collections.OrderedDict(
+      (name, t) for name, t in tensors.items()
+      if isinstance(t, Tensor) and t.attributes().deviceFormat)
+    decided = collections.OrderedDict((name, 'element') for name in offerable)
+    if not offerable:
+      return decided
+    print('Planning device formats...')
+    planner = OptimizedKernelGenerator(self._arch, RoutineCache(), DataCache(), routine_exporters, namespace,
+                                       families=families)
+    offers = collections.defaultdict(list)
+    def planOne(kernel):
+      if kernel.target == 'cpu':
+        return   # the host's kernels read the memory layout
+      touched = [name for name in FindTensors().visit(kernel.ast) if name in offerable]
+      if not touched:
+        return
+      got = planner.planKernel(kernel.nonZeroFlops, kernel.cfg, gemm_cfg, kernel.target, kernel.attrs)
+      for name in touched:
+        offers[name].append((kernel.name, got.get(name, {})))
+    for kernel in self._kernels:
+      planOne(kernel)
+    for family in self._kernelFamilies.values():
+      for group, kernel in family.items():
+        planOne(kernel)
+
+    def cost(offer, kind):
+      if kind in offer:
+        return float(offer[kind].get('cost', 1.0))
+      return 1.0   # element, unstated
+    def params(offer, kind):
+      return {k: v for k, v in offer[kind].items() if k != 'cost'}
+    choice = {}
+    for name, tensor in offerable.items():
+      lst = offers.get(name, [])
+      if not lst:
+        continue   # no device kernel touches it: nothing to decide
+      common = None
+      for _, offer in lst:
+        kinds = set(offer) | {'element'}
+        common = kinds if common is None else common & kinds
+      best = min(sorted(common), key=lambda k: (sum(cost(o, k) for _, o in lst), k != 'element'))
+      if best != 'element':
+        stated = [params(o, best) for _, o in lst if best in o]
+        if any(p != stated[0] for p in stated[1:]):
+          raise ValueError(f'the kernels offer {best} for {name} with different parameters.')
+        choice[name] = (best, stated[0])
+      total = {k: sum(cost(o, k) for _, o in lst) for k in sorted(common)}
+      print(f'  {name}: {best} ({", ".join(f"{k} {v:.3g}" for k, v in total.items())}, {len(lst)} kernel(s))')
+    # a family shares a run only as a whole
+    for baseName, members in families.items():
+      names = [t.name() for t in members.values() if t.name() in offerable]
+      kinds = {choice.get(n, ('element', None))[0] for n in names}
+      if 'members' in kinds and kinds != {'members'}:
+        print(f'  {baseName}: not every member takes the shared run; the family stays element')
+        for n in names:
+          choice.pop(n, None)
+      runs = {choice[n][1].get('run') for n in names if n in choice and choice[n][0] == 'members'}
+      if len(runs) > 1:
+        raise ValueError(f'the members of {baseName} are offered runs of different lengths: {sorted(runs)}')
+    from .memory import PatternMemoryLayout
+    from .ast.indices import Range
+    for name, (kind, p) in choice.items():
+      tensor = offerable[name]
+      entries = [tuple(int(i) for i in e) for e in p['entries']]
+      addresses = [int(a) for a in p['addresses']]
+      if len(entries) != len(addresses) or len(set(entries)) != len(entries):
+        raise ValueError(f'{name}: a {kind} offer states {len(entries)} entries and {len(addresses)} addresses.')
+      ml = tensor.memoryLayout()
+      held = set(tuple(int(i) for i in e) for e in ml.entries(*[Range(0, n) for n in tensor.shape()])) \
+        if ml.isSparse() else None
+      if held is not None and not held <= set(entries):
+        raise ValueError(f'{name}: the {kind} format drops entries the memory layout stores.')
+      layout = PatternMemoryLayout.fromAddresses(tensor.shape(), dict(zip(entries, addresses)))
+      run = int(p.get('run', 0)) if kind == 'members' else 0
+      if run and layout.requiredReals() > run:
+        raise ValueError(f'{name}: addresses beyond the family run of {run}.')
+      tensor.setDeviceLayout(layout, run)
+      decided[name] = kind
+    return decided
+
   def generate(self,
                outputDir: str,
                namespace='yateto',
@@ -525,6 +620,8 @@ class Generator(object):
       families.setdefault(tensor.baseNameWithNamespace(),
                           collections.OrderedDict())[tensor.group()] = tensor
 
+    decidedFormats = self._planDeviceFormats(tensors, families, routine_exporters, gemm_cfg, namespace)
+
     print('Generating kernels...')
     if routine_cache is None:
       cache = RoutineCache()
@@ -537,6 +634,7 @@ class Generator(object):
     optKernelGenerator = OptimizedKernelGenerator(self._arch, cache, dataCache,
                                                  routine_exporters, namespace,
                                                  families=families)
+    optKernelGenerator.decidedFormats = decidedFormats
 
     # Immediate operands some generator read from memory after all:
     # tensor name -> (operations that did, {kernel or family: how many kernels})

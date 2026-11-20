@@ -1,4 +1,5 @@
 import collections
+import itertools
 import contextlib
 import hashlib
 import operator
@@ -7,6 +8,7 @@ from functools import reduce
 from io import StringIO
 from ..memory import DenseMemoryLayout, PreparedImage
 from .. import aspp
+from ..ast.indices import Range
 from ..controlflow.visitor import DerivedScalarsList, ScalarsSet, SortedGlobalsList, SortedPrefetchList
 from ..controlflow.transformer import DetermineLocalInitialization
 from ..controlflow.graph import Guard
@@ -263,6 +265,35 @@ class OptimizedKernelGenerator(KernelGenerator):
       else:
         tensors[base_name] = {group}
 
+  def planKernel(self, nonZeroFlops, cfg, gemm_cfg, target, attrs=None):
+    """The plan pass for one kernel (`Generator.generate`): the exporter of
+    `target` is handed the kernel's description and asked which device formats
+    it offers for the tensors whose caller takes one. Nothing is written; the
+    routine and data caches are throwaway ones. Empty for a target without an
+    exporter, which offers nothing."""
+    if target not in self._routine_exporters:
+      return {}
+    from .cache import RoutineCache
+    from .datacache import DataCache
+    with Cpp(StringIO()) as fcpp:
+      attrs = attrs if attrs is not None else KernelAttributes()
+      factory = self._routine_factories[target](fcpp, self._arch, target, attrs, DataCache(), plan=True)
+      super().generate(fcpp, cfg, factory, RoutineCache(), gemm_cfg)
+      factory.post_generate(None)
+    return factory.formatOfferings()
+
+  #: Per tensor name, the device format the plan pass decided, to check what
+  #: the kernels say they read against (`_checkFormatRead`).
+  decidedFormats = None
+
+  def _checkFormatRead(self, name, kinds):
+    """A kernel's statement of the format it read a tensor in: the decided
+    one, or `element` where none was decided. Anything else is a kernel
+    generated against another format than the device copy holds."""
+    decided = (self.decidedFormats or {}).get(name, 'element')
+    if set(kinds) != {decided}:
+      raise ValueError(f'a kernel read {name} as {sorted(kinds)}, but its device format is {decided}.')
+
   def generateKernelOutline(self, nonZeroFlops, cfg, gemm_cfg, target, attrs=None):
     # NOTE: sorted, because these become the kernel's scalar members and a set
     #       enumerates in an order PYTHONHASHSEED varies between runs.
@@ -378,7 +409,21 @@ class OptimizedKernelGenerator(KernelGenerator):
     offeredMembers = collections.defaultdict(set)
     for bn in members:
       described[Tensor.splitBasename(bn)[1]].add(bn)
-    for offeredName, offered in factory.layoutOfferings().items():
+    offerings = factory.layoutOfferings()
+    formatKinds = getattr(factory, 'FORMAT_KINDS', ())
+    for offeredName, offered in list(offerings.items()):
+      kinds = {k: v for k, v in offered.items() if k in formatKinds}
+      if not kinds:
+        continue
+      # What the kernel read a tensor with a device format in: it must be the
+      # format decided (or `element` where none was). Not an arrangement.
+      rest = {k: v for k, v in offered.items() if k not in formatKinds}
+      if rest:
+        offerings[offeredName] = rest
+      else:
+        del offerings[offeredName]
+      self._checkFormatRead(offeredName, kinds)
+    for offeredName, offered in offerings.items():
       # Offered under whatever name the tensor was described by, so a member
       # of a family names that member, and only that member is rearranged.
       named = Tensor.isValidName(offeredName)
@@ -1264,6 +1309,38 @@ class UnitTestGenerator(KernelGenerator):
       return 1
     return min(2 ** len(conditions), cls.MAX_CASES)
 
+  @staticmethod
+  def _takesDeviceFormat(var):
+    tensor = getattr(var, 'tensor', None)
+    return tensor is not None and hasattr(tensor, 'attributes') and tensor.attributes().deviceFormat
+
+  def _hostImage(self, var):
+    """The host array a device operand is copied from: the tensor's own, or,
+    where its caller takes a device format, the image in that format."""
+    return f'_fmt_{self._tensorName(var)}' if self._takesDeviceFormat(var) else self._tensorName(var)
+
+  def _emitDeviceImage(self, cpp, var):
+    """For an operand whose caller takes a device format: its image in the
+    format tensor.h states (`DeviceIndex`, `DeviceSize`; the identity where the
+    plan pass kept the memory layout), built when the test runs -- the test is
+    written before the formats are decided. Read-only operands only, so far."""
+    if not self._takesDeviceFormat(var):
+      return
+    if var.writable:
+      raise NotImplementedError(f'{var.tensor.name()}: a unit test of a kernel writing a tensor with a device format')
+    tensor = var.tensor
+    prefix = f'{tensor.namespace}::' if tensor.namespace else ''
+    T = f'{prefix}{InitializerGenerator.TENSOR_NAMESPACE}::{tensor.baseName()}'
+    group = ', '.join(str(g) for g in tensor.group())
+    gi = f'[{T}::{InitializerGenerator.INDEX_FUN_NAME}({group})]' if tensor.group() else ''
+    ctype = var.datatype.ctype()
+    name = self._hostImage(var)
+    cpp(f'{ctype} {name}[{T}::{InitializerGenerator.DEVICE_SIZE_NAME}{gi}] = {{}};')
+    with cpp.For(f'int _j = 0; _j < static_cast<int>({T}::{InitializerGenerator.SIZE_FUN_NAME}({group})); ++_j'):
+      cpp(f'const int _a = {T}::{InitializerGenerator.DEVICE_INDEX_NAME}{gi}[_j];')
+      with cpp.If('_a >= 0'):
+        cpp(f'{name}[_a] = {self._tensorName(var)}[_j];')
+
   def generate(self, cpp, namespace, testName, kernelClass, cfg, target, gemm_cfg, testFramework, index=None, attrs=None):
     if target == 'gpu':
       if self._arch.backend in ['oneapi', 'acpp', 'hipsycl']:
@@ -1384,12 +1461,14 @@ class UnitTestGenerator(KernelGenerator):
            cpp(f'unsigned {self.FLAGS_MEM}[1] = {{1}};')
            data_malloc(self.DEV_FLAGS_MEM, f'sizeof({self.FLAGS_MEM})', 'unsigned*', self.STREAM)
          for var in variables:
+           self._emitDeviceImage(cpp, var)
+         for var in variables:
            ctype = var.datatype.ctype()
            # Room in front of the data for the offset the tensor states, and a
            # pointer per slot of the table where it reads one of several.
            offset, slots = self._offsetOf(var), self._slotsOf(var)
            data_malloc(self._devTensorName(var),
-                       f'sizeof({self._tensorName(var)})' + (f' + {offset} * sizeof({ctype})' if offset else ''),
+                       f'sizeof({self._hostImage(var)})' + (f' + {offset} * sizeof({ctype})' if offset else ''),
                        f'{ctype}*', self.STREAM)
            data_malloc(self._devPtrTensorName(var),
                        f'sizeof({ctype}*)' if slots == 1 else f'{slots} * sizeof({ctype}*)',
@@ -1400,7 +1479,7 @@ class UnitTestGenerator(KernelGenerator):
            data_malloc(self.DEV_INDICES_MEM, f'sizeof({self.INDICES_MEM})', 'unsigned*', self.STREAM)
          for var in variables:
            ctype = var.datatype.ctype()
-           data_memcpy(self._devData(var), self._tensorName(var), f'sizeof({self._tensorName(var)})', self.STREAM)
+           data_memcpy(self._devData(var), self._hostImage(var), f'sizeof({self._hostImage(var)})', self.STREAM)
            slots = self._slotsOf(var)
            if slots == 1:
              data_memcpy(self._devPtrTensorName(var), f'&{self._devTensorName(var)}', f'sizeof({ctype}*)', self.STREAM)
@@ -2087,6 +2166,47 @@ class InitializerGenerator(object):
     size = {group: [tensor.memoryLayout().requiredReals()] for group,tensor in tensors.items()}
     self._array(cpp, self._numberType, name + self.SHAPE_NAME, shape, groupSize, declarationOnly)
     self._array(cpp, self._numberType, name + self.SIZE_NAME, size, groupSize, declarationOnly, alwaysArray=False)
+    self._deviceFormat(cpp, name, tensors, groupSize, declarationOnly)
+
+  #: The device format's constants (`_deviceFormat`).
+  DEVICE_INDEX_NAME = 'DeviceIndex'
+  DEVICE_SIZE_NAME = 'DeviceSize'
+  DEVICE_RUN_NAME = 'DeviceRun'
+
+  def _deviceFormat(self, cpp, name, tensors, groupSize, declarationOnly):
+    """Where the device copy holds what the memory layout stores, for a family
+    whose device format the plan pass decided (`Tensor.deviceLayout`):
+    `DeviceIndex[group][i]`, the device address of the entry at memory-layout
+    address i (-1 for a slot that holds no entry); `DeviceSize`, the reals a
+    member's device format spans; `DeviceRun`, the reals of the family's
+    shared run where its members lie interleaved in one (the `members` kind,
+    every member then bound at the run's start), else 0. Nothing for a
+    family without one, so that its header is what it was."""
+    if not any(t.attributes().deviceFormat for t in tensors.values()):
+      return
+    index = {}
+    dsize = {}
+    run = 0
+    for group, tensor in tensors.items():
+      ml, dl = tensor.memoryLayout(), tensor.deviceLayout()
+      if dl is None:
+        dl = ml
+      slots = [-1] * ml.requiredReals()
+      entries = ml.entries(*[Range(0, n) for n in tensor.shape()]) if ml.isSparse() else \
+        list(itertools.product(*[range(r.start, r.stop) for r in ml.bbox()]))
+      for entry in entries:
+        entry = tuple(int(i) for i in entry)
+        slots[int(ml.address(entry))] = int(dl.address(entry))
+      index[group] = slots
+      dsize[group] = [dl.requiredReals()]
+      run = max(run, tensor.deviceRun())
+    self._array(cpp, 'int', name + self.DEVICE_INDEX_NAME, index, groupSize, declarationOnly)
+    self._array(cpp, self._numberType, name + self.DEVICE_SIZE_NAME, dsize, groupSize, declarationOnly,
+                alwaysArray=False)
+    if declarationOnly:
+      cpp(f'{CONSTEXPR} {self._numberType} {name}{self.DEVICE_RUN_NAME};')
+    else:
+      cpp(f'{CONSTEXPR} {STATIC} {self._numberType} {name}{self.DEVICE_RUN_NAME} = {run};')
 
   def _init(self, cpp, baseName, baseNameWithoutNamespace, name, tensors, declarationOnly):
     groupSize = self._groupSize[baseName]

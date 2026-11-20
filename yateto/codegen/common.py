@@ -58,9 +58,20 @@ class TensorDescription(object):
     return None if tensor is None else tensor.attributes()
 
 class IndexedTensorDescription(TensorDescription):
-  def __init__(self, name, indices, memoryLayout, eqspp, is_compute_constant=False, is_temporary=False, values=None, datatype=None, addressing=None, attrs=None):
+  def __init__(self, name, indices, memoryLayout, eqspp, is_compute_constant=False, is_temporary=False, values=None, datatype=None, addressing=None, attrs=None, deviceLayout=None, deviceRun=0):
     super().__init__(name, memoryLayout, eqspp, is_compute_constant, is_temporary, values, datatype, addressing, attrs=attrs)
     self.indices = indices
+    #: The device copy's format where the plan pass decided one
+    #: (`Tensor.deviceLayout`), else None; and the family run it lies in.
+    self.deviceLayout = deviceLayout
+    self.deviceRun = deviceRun
+
+  @staticmethod
+  def deviceOf(tensor):
+    """The device format of `tensor` and its family run, or (None, 0)."""
+    if tensor is None or not hasattr(tensor, 'deviceLayout'):
+      return None, 0
+    return tensor.deviceLayout(), tensor.deviceRun()
 
   @classmethod
   def fromNode(cls, var, node):
@@ -83,8 +94,9 @@ class IndexedTensorDescription(TensorDescription):
       # to be deduced here, a result stating its mode was described twice,
       # differently, and the export refused it.
       addressing = var.tensor.addressing
+    device = cls.deviceOf(getattr(baseNode, 'tensor', None) or getattr(var, 'tensor', None))
     return cls(str(var), node.indices, var.memoryLayout(), node.eqspp(), is_const, var.is_temporary, values, datatype, addressing,
-               attrs=cls.attributesOf(var))
+               attrs=cls.attributesOf(var), deviceLayout=device[0], deviceRun=device[1])
 
   @classmethod
   def fromVar(cls, var, indices):
@@ -99,8 +111,9 @@ class IndexedTensorDescription(TensorDescription):
         if is_const:
           values = var.tensor.values()
         addressing = var.tensor.addressing
+    device = cls.deviceOf(getattr(var, 'tensor', None))
     return cls(str(var), indices, var.memoryLayout(), var.eqspp(), is_const, var.is_temporary, values, datatype, addressing,
-               attrs=cls.attributesOf(var))
+               attrs=cls.attributesOf(var), deviceLayout=device[0], deviceRun=device[1])
 
 def hasStorage(term):
   """Whether an operand is read through its memory layout.

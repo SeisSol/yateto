@@ -299,7 +299,7 @@ class TestTensorAttributes:
     def test_an_unknown_attribute_is_rejected_with_the_known_ones(self):
         # A misspelt claim does nothing, and nothing tells it from a claim
         # that was never made.
-        with pytest.raises(ValueError, match=r"'temporl'.*known are 'temporal'"):
+        with pytest.raises(ValueError, match=r"'temporl'.*known are 'format', 'temporal'"):
             Tensor("A", (2, 2), attrs={"temporl": "invariant"})
 
     def test_a_value_the_attribute_does_not_take_is_rejected(self):
@@ -354,7 +354,9 @@ class TestTensorAttributes:
         # while each one permits. One that changes what the stored numbers mean
         # needs a field of its own and an interface version, not an entry here
         # (TensorAttributes, ExportGenerator); this is the place that notices.
-        assert set(TensorAttributes.KNOWN) == {"temporal"}
+        # `format: 'device'` permits: the format itself travels in `addresses`
+        # (interface 9), and a reader ignoring the attribute offers nothing.
+        assert set(TensorAttributes.KNOWN) == {"temporal", "format"}
 
 
 # ---------------------------------------------------------------------------

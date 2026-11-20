@@ -239,12 +239,13 @@ def mixed(g):
 
 
 class TestExport:
-    def test_the_version_is_eight(self):
-        assert ExportGenerator.INTERFACE_VERSION == 8
+    def test_the_version_is_nine(self):
+        # 8 brought the binding; 9 the `addresses` of a device format.
+        assert ExportGenerator.INTERFACE_VERSION == 9
 
     def test_a_kernel_states_the_version(self, tmp_path):
         [description], _ = exportAll(mixed, tmp_path)
-        assert description['version'] == 8
+        assert description['version'] == 9
 
     def test_every_mode_has_its_formula_and_binding(self, tmp_path):
         [description], _ = exportAll(mixed, tmp_path)

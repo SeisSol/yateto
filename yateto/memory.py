@@ -747,7 +747,24 @@ class PatternMemoryLayout(MemoryLayout):
     self._nonzeros = list(nonzeros)
 
   def requiredReals(self):
-    return len(self._nonzeros)
+    # The largest address plus one: the entries numbered in their order fill
+    # 0..n-1, and an explicit pattern (`pattern=`, a device format) may leave
+    # gaps where the members of a family lie interleaved.
+    return int(self._pattern.max()) if len(self._nonzeros) > 0 else 0
+
+  @classmethod
+  def fromAddresses(cls, shape, addresses, alignmentArch=None):
+    """The entries `addresses` maps to their addresses, stored there: an order
+    of its own, gaps allowed (a device format; see `Tensor.setDeviceLayout`)."""
+    pattern = np.zeros(tuple(shape), dtype=int, order='F')
+    seen = set()
+    for entry, addr in addresses.items():
+      addr = int(addr)
+      if addr < 0 or addr in seen:
+        raise ValueError(f'address {addr} of entry {entry} is negative or taken twice')
+      seen.add(addr)
+      pattern[tuple(entry)] = addr + 1
+    return cls(None, pattern=pattern, alignmentArch=alignmentArch)
 
   def isSparse(self):
     return True

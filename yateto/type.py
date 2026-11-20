@@ -587,11 +587,23 @@ class TensorAttributes:
   field of its own in the description, an interface version bump and a
   reading in yateto's own generators, so that whatever cannot honor it
   refuses the kernel rather than builds it.
+
+  `format` says who decides how the data is held on the device. `'device'`
+  claims that the caller holds the tensor's device copy in whatever format the
+  generation decides -- its allocation and every access of its own go through
+  what yateto generates for the tensor -- while the host copy keeps the
+  tensor's memory layout. It permits as the others do: a generator that does
+  not read it offers nothing, the device format is the memory layout, and the
+  kernel is the one it was. Which format the device copy gets is decided
+  before any kernel is written, from what the exporters offer for it
+  (`Generator.generate`'s plan pass); the format itself then travels in a
+  field of its own (interface 9), which a reader that cannot honor it refuses.
   """
 
   TEMPORAL = 'temporal'
+  FORMAT = 'format'
   #: The attributes, and the values each one takes.
-  KNOWN = {TEMPORAL: ('invariant',)}
+  KNOWN = {TEMPORAL: ('invariant',), FORMAT: ('device',)}
 
   def __init__(self, attrs=None):
     attrs = dict(attrs) if attrs else {}
@@ -611,6 +623,11 @@ class TensorAttributes:
   def timeInvariant(self):
     """Whether the data is claimed not to change over the time loop."""
     return self._attrs.get(self.TEMPORAL) == 'invariant'
+
+  @property
+  def deviceFormat(self):
+    """Whether the caller takes a device format the generation decides."""
+    return self._attrs.get(self.FORMAT) == 'device'
 
   def as_dict(self):
     """The attributes as the external code generators get them.
@@ -697,6 +714,13 @@ class Tensor(IdentifiedType):
         f'Give it values, or address it in memory.')
 
     self.setMemoryLayout(memoryLayoutClass, alignStride)
+    #: The format of the device copy where the plan pass chose one for it
+    #: (`setDeviceLayout`), else None: the device holds the memory layout.
+    self._deviceLayout = None
+    #: For a format shared by a family's members (the `members` kind): the
+    #: reals of the family's run on the device, every member bound at its
+    #: start; 0 otherwise.
+    self._deviceRun = 0
 
   def isPassedByValue(self):
     """Whether this tensor is handed over by value rather than by pointer."""
@@ -753,6 +777,28 @@ class Tensor(IdentifiedType):
   def attributes(self):
     """What the caller states about this tensor's data; see TensorAttributes."""
     return self._attrs
+
+  def deviceLayout(self):
+    """The device copy's format where one was decided, else None."""
+    return self._deviceLayout
+
+  def deviceRun(self):
+    """The reals of the family's shared run on the device (`members`), else 0."""
+    return self._deviceRun
+
+  def setDeviceLayout(self, layout, run=0):
+    """Decides the device copy's format: a memory layout over the same shape
+    that stores at least the entries the memory layout stores. Only for a
+    tensor whose caller takes one (`format: 'device'`)."""
+    if layout is not None:
+      if not self._attrs.deviceFormat:
+        raise ValueError(f'{self._name}: a device format for a tensor whose caller '
+                         f'does not take one (attribute format: device).')
+      if tuple(layout.shape()) != tuple(self._shape):
+        raise ValueError(f'{self._name}: a device format of shape {layout.shape()} '
+                         f'for a tensor of shape {self._shape}.')
+    self._deviceLayout = layout
+    self._deviceRun = run if layout is not None else 0
 
   def setAttributes(self, attrs):
     """Replaces what the caller states about this tensor's data.

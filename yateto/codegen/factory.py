@@ -820,6 +820,19 @@ class ExportGenerator:
   #: What this yateto sends, raised whenever a field is added that an
   #: exporter ignoring it would get *wrong* rather than merely miss.
   #:
+  #: 9: an `spp` storage may state `addresses`: the address of each entry, in
+  #:    the order the entries are listed (which is by address). Absent, the
+  #:    entries lie at 0..n-1, as before. Present where a device format the
+  #:    plan pass decided puts them elsewhere -- in an order of its own, or
+  #:    with gaps where the members of a family lie interleaved in one run
+  #:    (`Tensor.setDeviceLayout`; the description of a device kernel states
+  #:    the device copy's format, the host's kernels keep the memory layout).
+  #:    An exporter ignoring the field reads every entry at another entry's
+  #:    address. An exporter that plans (`plan()`) is also asked, before any
+  #:    kernel is written, which formats it offers for the tensors whose
+  #:    caller takes one (attribute `format: 'device'`), through
+  #:    `layout_offerings` and the kinds `element`, `pattern` and `members`.
+  #:
   #: 8: a tensor states its `binding`: where an element's data is, in numbers
   #:    the formula leaves at its default. `null` for a tensor whose formula
   #:    names no element (`'&'`, `''`, `null`); otherwise `stride` (null: the
@@ -871,7 +884,7 @@ class ExportGenerator:
   #:    runs every operation over the whole storage; for an assignment that
   #:    writes over entries the operation was never meant to touch. Sparse
   #:    layouts are also described now, by their entries, rather than refused.
-  INTERFACE_VERSION = 8
+  INTERFACE_VERSION = 9
 
   def __init__(self, arch, attrs=None):
     self.arch = arch
@@ -901,8 +914,8 @@ class ExportFactory(KernelFactory):
 
   @classmethod
   def makeFactory(cls, generator):
-    return lambda cpp, arch, target, attrs=None, dataCache=None: cls(
-      cls._makeExporter(generator, arch, attrs), cpp, arch, target, attrs, dataCache)
+    return lambda cpp, arch, target, attrs=None, dataCache=None, plan=False: cls(
+      cls._makeExporter(generator, arch, attrs), cpp, arch, target, attrs, dataCache, plan=plan)
 
   @staticmethod
   def _makeExporter(generator, arch, attrs):
@@ -943,9 +956,12 @@ class ExportFactory(KernelFactory):
 
     return exporter
 
-  def __init__(self, generator, cpp, arch, target, attrs=None, dataCache=None):
+  def __init__(self, generator, cpp, arch, target, attrs=None, dataCache=None, plan=False):
     super().__init__(cpp, arch, target, attrs, dataCache)
     self.generator = generator
+    #: The plan pass (`Generator.generate`): the exporter is handed the kernel
+    #: and asked what it offers, and writes nothing.
+    self._plan = plan
     self.tensors = {}
     self.operations = []
     self.scalarcounter = 0
@@ -997,7 +1013,34 @@ class ExportFactory(KernelFactory):
                                                  type(offerings).__name__))
     return offerings
 
+  #: The kinds of a format offer (`formatOfferings`), as against the
+  #: arrangements of constants (`layoutOfferings`).
+  FORMAT_KINDS = ('element', 'pattern', 'members')
+
+  def formatOfferings(self):
+    """What the exporter offers for the device formats of the tensors whose
+    caller takes one: `{tensor: {kind: {..., 'cost': c}}}`, a cost relative to
+    `element` (1.0). Only the format kinds; the plan pass writes no kernel, so
+    there is no constant to arrange."""
+    offers = self.layoutOfferings()
+    result = {}
+    for name, offer in offers.items():
+      kinds = {k: v for k, v in offer.items() if k in self.FORMAT_KINDS}
+      if kinds:
+        result[name] = kinds
+    return result
+
   def post_generate(self, routine_cache):
+    if self._plan:
+      self.generator.add_kernel({
+        'version': ExportGenerator.INTERFACE_VERSION,
+        'tensors': list(self.tensors.values()),
+        'operations': self.operations,
+      })
+      plan = getattr(self.generator, 'plan', None)
+      if plan is not None:
+        plan()
+      return
     self.generator.add_kernel({
       'version': ExportGenerator.INTERFACE_VERSION,
       # dict order is insertion order, and a tensor is inserted the first
@@ -1112,6 +1155,14 @@ class ExportFactory(KernelFactory):
     anything if every operand contributes its box in the same space.
     """
     ml = tensorIndexed.memoryLayout
+    device = getattr(tensorIndexed, 'deviceLayout', None) if self._target == 'gpu' else None
+    if device is not None:
+      # The device copy's format, which a device kernel reads; the memory
+      # layout stays the host's. A slice of it is not addressed yet.
+      if isinstance(ml, MemoryLayoutView):
+        raise NotImplementedError(
+          f'{tensorIndexed.name}: a slice of a tensor with a device format')
+      ml = device
 
     # A view names a slice. Peel the views off to reach the storage, adding
     # up the shift they impose on the way.
@@ -1143,6 +1194,11 @@ class ExportFactory(KernelFactory):
         'type': 'spp',
         'entries': [self._ints(entry) for entry in entries]
       }
+      # Stated only where they are not 0..n-1 (interface 9): an order of its
+      # own is already the order of the list, gaps are not.
+      addresses = [int(ml.address(entry)) for entry in entries]
+      if addresses != list(range(len(entries))):
+        storage['addresses'] = addresses
     else:
       raise NotImplementedError(
         f'{tensorIndexed.name} has a {ml.__class__.__name__}, which the '

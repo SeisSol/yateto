@@ -163,7 +163,7 @@ class OptimizedKernelGenerator(KernelGenerator):
 
 
   def __init__(self, arch, routineCache, dataCache, routine_exporters, namespace='',
-               families=None):
+               families=None, deviceLayouts=None):
     super().__init__(arch)
     self._routineCache = routineCache
     #: Reachable while the kernels are written out, and not only afterwards,
@@ -181,6 +181,11 @@ class OptimizedKernelGenerator(KernelGenerator):
     #: about has to be stored twice.
     self._arrangements = collections.OrderedDict()
     self._routine_exporters = routine_exporters
+    #: Per target, whether its kernels were generated against the tensors'
+    #: device layouts (`Tensor.deviceLayout`). What a kernel says about its
+    #: operands -- how a family is arranged, how many bytes it moves -- says it
+    #: about the layouts it reads.
+    self._deviceLayouts = deviceLayouts if deviceLayouts is not None else (lambda target: False)
     self._poolType = '::{}{}'.format('{}::'.format(namespace) if namespace else '',
                                      PoolGenerator.POOL_STRUCT_NAME)
 
@@ -279,6 +284,8 @@ class OptimizedKernelGenerator(KernelGenerator):
     inConstTensors = {}
     inTensors = {}
     outTensors = {}
+    # Whether this kernel reads its operands as the device holds them.
+    device = self._deviceLayouts(target)
 
     # The body first: which immediate operands a generator could not take, and
     # so reads from memory after all, is only known once it has been asked.
@@ -330,13 +337,13 @@ class OptimizedKernelGenerator(KernelGenerator):
       # Noted per member. The family is what is arranged, so the layouts are
       # put together into one once every operand has been seen.
       members.setdefault(bn, collections.OrderedDict())[var.tensor.group()] = \
-        var.tensor.memoryLayout()
+        var.tensor.layoutFor(device)
       addressing.setdefault(bn, collections.OrderedDict())[var.tensor.group()] = \
         var.tensor.addressing
 
       nm = var.tensor.nameWithNamespace()
 
-      size = var.tensor.memoryLayout().storage().requiredReals() * self._arch.bytesPerReal
+      size = var.tensor.layoutFor(device).storage().requiredReals() * self._arch.bytesPerReal
       if var.tensor.is_compute_constant():
         inConstTensors[nm] = size
       else:
@@ -354,7 +361,7 @@ class OptimizedKernelGenerator(KernelGenerator):
     # A member this kernel never reads is in the table it is handed all the
     # same, and a family of tensors laid out differently is that family held
     # one way rather than two arrangements in conflict.
-    layouts = {baseName: Arrangement.of(self._families[baseName])
+    layouts = {baseName: Arrangement.of(self._families[baseName], device)
                if baseName in self._families else Arrangement(byGroup)
                for baseName, byGroup in members.items()}
 
@@ -1264,7 +1271,20 @@ class UnitTestGenerator(KernelGenerator):
       return 1
     return min(2 ** len(conditions), cls.MAX_CASES)
 
-  def generate(self, cpp, namespace, testName, kernelClass, cfg, target, gemm_cfg, testFramework, index=None, attrs=None):
+  @staticmethod
+  def _heldAlike(tensor):
+    """Whether the device holds `tensor`'s data at the addresses the host does.
+
+    What a test copies to the device as it is, byte for byte, has to be. The
+    alignment either promises does not move a number, so it is not asked.
+    """
+    host, device = tensor.memoryLayout(), tensor.deviceLayout()
+    return device is host or (type(device) is type(host) and device == host)
+
+  def generate(self, cpp, namespace, testName, kernelClass, cfg, target, gemm_cfg, testFramework, index=None, attrs=None,
+               deviceLayouts=False):
+    """`deviceLayouts`: the kernel reads its operands as the device holds them
+    (`Tensor.deviceLayout`)."""
     if target == 'gpu':
       if self._arch.backend in ['oneapi', 'acpp', 'hipsycl']:
         # (name queue_op "stream_op" for consistency with the existing C++ interface)
@@ -1323,6 +1343,17 @@ class UnitTestGenerator(KernelGenerator):
     pooled = lambda var: (var.tensor.is_compute_constant() and not var.writable
                           and str(var) not in guards)
     bindPool = any(not var.tensor.isPassedAsArgument() or pooled(var) for var in variables)
+    if device_test and deviceLayouts:
+      # The test fills every operand as the host holds it and copies it over
+      # as it is. A constant the kernel binds comes from the pool in the
+      # arrangement the kernel reads; anything else has to be held alike, or
+      # the kernel would read the host's numbers at the device's addresses.
+      for var in variables:
+        if var.tensor.isPassedAsArgument() and not pooled(var) and not self._heldAlike(var.tensor):
+          raise NotImplementedError(
+            f'The device test of {kernelClass} would copy {var.tensor.name()} to the device as '
+            f'the host holds it, and the kernel reads it as the device does, which differs. '
+            f'Generate without unit tests for now.')
     kernel_prefix = '{}::'.format(namespace) if namespace else ''
     with cpp.Function(**testFramework.functionArgs(testName)):
       # A guarded kernel is several kernels: which statements run depends on

@@ -191,6 +191,9 @@ class AST2ControlFlow(Visitor):
                                ('addressing', tensor.addressing, bound.addressing),
                                ('datatype', datatype, boundType),
                                ('memory layout', tensor.memoryLayout(), bound.memoryLayout()),
+                               # and as the device holds it: a kernel for the
+                               # device reads that one
+                               ('device layout', tensor.deviceLayout(), bound.deviceLayout()),
                                # what the caller claims about the data is
                                # declared with it: an exporter reads it per name
                                ('attribute', tensor.attributes(), bound.attributes())):

@@ -3,7 +3,7 @@ import dataclasses
 import re
 from typing import ClassVar
 from numpy import ndarray, zeros, float64
-from .memory import DenseMemoryLayout
+from .memory import DenseMemoryLayout, MemoryLayout, MemoryLayoutView
 from . import aspp
 from enum import Enum
 import math
@@ -696,6 +696,8 @@ class Tensor(IdentifiedType):
         f'{name} is addressed as {self.addressing} but carries no values. '
         f'Give it values, or address it in memory.')
 
+    # None: the device holds the data as the host does (`deviceLayout`).
+    self._deviceLayout = None
     self.setMemoryLayout(memoryLayoutClass, alignStride)
 
   def isPassedByValue(self):
@@ -746,9 +748,61 @@ class Tensor(IdentifiedType):
     return hash((self.nameWithNamespace(), self._shape, self.addressing))
 
   def setMemoryLayout(self, memoryLayoutClass, alignStride=False, alignmentArch=None):
+    self._refuseNewHostLayout()
     self._memoryLayout = memoryLayoutClass.fromSpp(self._groupSpp,
                                                    alignStride=alignStride,
                                                    alignmentArch=alignmentArch)
+
+  def deviceLayout(self):
+    """How the device holds this tensor's data.
+
+    The data of a tensor has two homes in a run with a device: the host's,
+    which `memoryLayout` describes and which every kernel on the host, the
+    views and the initialization code read, and the device's. The two may
+    hold it differently -- the device has other needs than the host, and
+    what it reads its operands in is the device code generator's to say -- so
+    the device's is a layout of its own. Where none was set it is the host's,
+    the same object: the device holds the data as the host does, which is what
+    it did before a tensor had two layouts.
+
+    Which kernels read it is the generator's question, not the tensor's: only
+    those that a generator declaring as much (`ExportGenerator.DEVICE_LAYOUTS`)
+    generates for the device. Every other kernel, the ones for the device
+    included, reads `memoryLayout`.
+    """
+    return self._memoryLayout if self._deviceLayout is None else self._deviceLayout
+
+  def setDeviceLayout(self, layout):
+    """Lets the device hold this tensor's data in `layout`; None for as the
+    host does.
+
+    `layout` has the tensor's shape and holds every entry its pattern does,
+    as the host's layout does: it is where the same numbers are, not other
+    numbers. Set it once the host layout is final -- a new host layout
+    (`setMemoryLayout`, `setGroupSpp`) is refused while one is set, since the
+    device layout was made for the old one.
+    """
+    if layout is not None:
+      if not isinstance(layout, MemoryLayout) or isinstance(layout, MemoryLayoutView):
+        raise ValueError(f'{self._name}: a device layout is the storage of a whole tensor, '
+                         f'not a {type(layout).__name__}.')
+      if tuple(layout.shape()) != tuple(self._shape):
+        raise ValueError(f'{self._name}: a device layout of shape {tuple(layout.shape())} '
+                         f'for a tensor of shape {self._shape}.')
+      if not layout.isCompatible(self._groupSpp):
+        raise ValueError(f'{self._name}: the device layout does not hold every entry the '
+                         f'tensor\'s pattern does.')
+    self._deviceLayout = layout
+
+  def layoutFor(self, device):
+    """The device layout if `device`, else the host's."""
+    return self.deviceLayout() if device else self._memoryLayout
+
+  def _refuseNewHostLayout(self):
+    if self._deviceLayout is not None:
+      raise ValueError(f'{self._name} has a device layout of its own, made for the host '
+                       f'layout it has now; set the host layout first, then the device '
+                       f'layout, or clear the device layout (setDeviceLayout(None)) first.')
 
   def attributes(self):
     """What the caller states about this tensor's data; see TensorAttributes."""
@@ -779,6 +833,9 @@ class Tensor(IdentifiedType):
     self._groupSpp = spp
 
   def setGroupSpp(self, spp):
+    # Before anything changes, so that a refused pattern leaves the tensor as
+    # it was.
+    self._refuseNewHostLayout()
     self._setSparsityPattern(spp, setOnlyGroupSpp=True)
     # Rebuilt against the architecture the layout already aligns to, so that a
     # regrouped tensor keeps the arrangement its consumers were generated for.

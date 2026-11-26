@@ -56,9 +56,10 @@ class Arrangement(object):
       sorted(members.items(), key=lambda item: item[0]))
 
   @classmethod
-  def of(cls, tensors):
-    """The arrangement a family gives itself."""
-    return cls({group: tensor.memoryLayout() for group, tensor in tensors.items()})
+  def of(cls, tensors, device=False):
+    """The arrangement a family gives itself: as the host holds it, or as the
+    device does (`Tensor.deviceLayout`) if `device`."""
+    return cls({group: tensor.layoutFor(device) for group, tensor in tensors.items()})
 
   def groups(self):
     return list(self._members.keys())

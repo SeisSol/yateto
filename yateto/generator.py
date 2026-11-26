@@ -6,11 +6,12 @@ from functools import wraps
 from yateto import Tensor
 from .ast.cost import BoundingBoxCostEstimator
 from .ast.node import Node
-from .ast.visitor import ComputeOptimalFlopCount, FindIndexPermutations, FindTensors, FindPrefetchCapabilities
+from .ast.visitor import ComputeOptimalFlopCount, FindIndexPermutations, FindTensors, FindPrefetchCapabilities, UseDeviceLayouts
 from .ast.transformer import *
 from .codegen.cache import *
 from .codegen.datacache import DataCache
 from .codegen.common import KernelAttributes
+from .codegen.factory import ExportFactory
 from .codegen.code import Cpp
 from .codegen.test_framework import *
 from .codegen.visitor import *
@@ -92,9 +93,16 @@ class Kernel(object):
     self.cfg = ast2cf.cfg()
     self.cfg = LivenessAnalysis().visit(self.cfg)
 
-  def prepareUntilCodeGen(self, cost_estimator, enableFusedGemm: bool, productsAsGemms: bool = False):
+  def prepareUntilCodeGen(self, cost_estimator, enableFusedGemm: bool, productsAsGemms: bool = False,
+                          deviceLayouts: bool = False):
     """`productsAsGemms`: the generators for this kernel do products as
-    GEMMs and know nothing element-wise, see ast.cost.ProductsAsGemms."""
+    GEMMs and know nothing element-wise, see ast.cost.ProductsAsGemms.
+    `deviceLayouts`: the generator for this kernel reads the tensors as the
+    device holds them (`Tensor.deviceLayout`), and the kernel is optimized
+    and generated against those layouts."""
+    if deviceLayouts:
+      for ast in self.ast:
+        UseDeviceLayouts().visit(ast)
     estimator = costEstimatorFor(cost_estimator, self.target)
     self.nonZeroFlops = 0
     for a in self.ast:
@@ -212,9 +220,11 @@ class KernelFamily(object):
     for kernel in self._kernels.values():
       kernel.prepareUntilUnitTest(arch)
 
-  def prepareUntilCodeGen(self, costEstimator, enableFusedGemm: bool, productsAsGemms=lambda target: False):
+  def prepareUntilCodeGen(self, costEstimator, enableFusedGemm: bool, productsAsGemms=lambda target: False,
+                          deviceLayouts=lambda target: False):
     for kernel in self._kernels.values():
-      kernel.prepareUntilCodeGen(costEstimator, enableFusedGemm, productsAsGemms(kernel.target))
+      kernel.prepareUntilCodeGen(costEstimator, enableFusedGemm, productsAsGemms(kernel.target),
+                                 deviceLayouts(kernel.target))
 
 def costEstimatorFor(costEstimator, target):
   """Which estimator a kernel for this target is reassociated with.
@@ -429,6 +439,15 @@ class Generator(object):
     chainforge_spec = importlib.util.find_spec('chainforge')
     enableFusedGemm = (hasGemmforge and bool(chainforge_spec)) or hasTinytc
 
+    # Which kernels read the tensors as the device holds them: those for the
+    # device that an exporter generates which says it reads device layouts
+    # (`ExportGenerator.DEVICE_LAYOUTS`). Every other kernel -- on the host,
+    # or for the device through the generators yateto drives itself -- reads
+    # the host layouts. Settled here, before anything is optimized: the
+    # layouts a kernel reads are fixed from then on.
+    deviceLayouts = lambda target: (target == 'gpu' and
+                                    ExportFactory.readsDeviceLayouts(routine_exporters.get(target)))
+
     print('Deducing indices...')
     for kernel in self._kernels:
       kernel.prepareUntilUnitTest(self._arch)
@@ -457,10 +476,12 @@ class Generator(object):
       print('Generating unit tests...')
     def unit_test_body(cpp, testFramework):
         for kernel in self._kernels:
-            UnitTestGenerator(self._arch).generate(cpp, kernel.namespace, kernel.name, kernel.name, kernel.cfg, kernel.target, gemm_cfg, testFramework, attrs=kernel.attrs)
+            UnitTestGenerator(self._arch).generate(cpp, kernel.namespace, kernel.name, kernel.name, kernel.cfg, kernel.target, gemm_cfg, testFramework, attrs=kernel.attrs,
+                                                   deviceLayouts=deviceLayouts(kernel.target))
         for family in self._kernelFamilies.values():
             for group, kernel in family.items():
-                UnitTestGenerator(self._arch).generate(cpp, kernel.namespace, kernel.name, family.name, kernel.cfg, kernel.target, gemm_cfg, testFramework, group, attrs=kernel.attrs)
+                UnitTestGenerator(self._arch).generate(cpp, kernel.namespace, kernel.name, family.name, kernel.cfg, kernel.target, gemm_cfg, testFramework, group, attrs=kernel.attrs,
+                                                       deviceLayouts=deviceLayouts(kernel.target))
     if 'doctest' in unit_tests:
       with Cpp(fUTdoctest.cpp) as cpp:
           Doctest(self._arch).generate(cpp, namespace, fKernels.hName, fInit.hName, unit_test_body)
@@ -477,10 +498,11 @@ class Generator(object):
     print('Optimizing ASTs...')
     for kernel in self._kernels:
       print(f'{kernel.name} ({len(kernel.ast)} AST(s))')
-      kernel.prepareUntilCodeGen(cost_estimator, enableFusedGemm, productsAsGemms(kernel.target))
+      kernel.prepareUntilCodeGen(cost_estimator, enableFusedGemm, productsAsGemms(kernel.target),
+                                 deviceLayouts(kernel.target))
     for family in self._kernelFamilies.values():
       print(f'{family.name} ({sum(len(kernel.ast) for kernel in family.kernels())} AST(s))')
-      family.prepareUntilCodeGen(cost_estimator, enableFusedGemm, productsAsGemms)
+      family.prepareUntilCodeGen(cost_estimator, enableFusedGemm, productsAsGemms, deviceLayouts)
 
     # Create mapping from namespace to kernel/family
     kernel_dict = {}
@@ -536,7 +558,8 @@ class Generator(object):
     dataCache = DataCache()
     optKernelGenerator = OptimizedKernelGenerator(self._arch, cache, dataCache,
                                                  routine_exporters, namespace,
-                                                 families=families)
+                                                 families=families,
+                                                 deviceLayouts=deviceLayouts)
 
     # Immediate operands some generator read from memory after all:
     # tensor name -> (operations that did, {kernel or family: how many kernels})

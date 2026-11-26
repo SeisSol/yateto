@@ -807,6 +807,9 @@ class ExportGenerator:
     ahead of the time loop -- so an exporter that does not read one builds the
     kernel it built before, which is correct. Being among `attrs` is what
     lists a key as safe to ignore: a reader skips the ones it does not know.
+  - what an exporter declares about itself -- `DEVICE_LAYOUTS` -- which an
+    exporter that predates it does not declare, and yateto then treats it as
+    it treated every exporter before.
 
   An attribute that changes what the stored numbers *mean* -- a scale, a
   storage precision, an inner layout -- cannot travel that way, since an
@@ -872,6 +875,24 @@ class ExportGenerator:
   #:    writes over entries the operation was never meant to touch. Sparse
   #:    layouts are also described now, by their entries, rather than refused.
   INTERFACE_VERSION = 8
+
+  #: Whether the kernels this exporter generates for the device read the
+  #: tensors as the device holds them (`Tensor.deviceLayout`) rather than as
+  #: the host does (`Tensor.memoryLayout`).
+  #:
+  #: The description of a kernel states the layouts the kernel is generated
+  #: against -- `storage`, `alignment`, `binding` -- so an exporter that reads
+  #: device layouts reads them where it reads every layout, and needs no field
+  #: of its own: hence no version. What it takes on is the agreement that the
+  #: device holds the data that way, which is why it is declared rather than
+  #: assumed. One that does not declare it gets the host layouts, which is
+  #: what every exporter got before a tensor had two; so do the kernels for
+  #: the host, whoever generates them, and those for the device that yateto
+  #: generates itself.
+  #:
+  #: Read off what is registered (`ExportFactory.readsDeviceLayouts`), before
+  #: any kernel is handed over.
+  DEVICE_LAYOUTS = False
 
   def __init__(self, arch, attrs=None):
     self.arch = arch
@@ -942,6 +963,21 @@ class ExportFactory(KernelFactory):
         f'ignoring it gets wrong. Update the exporter rather than this check.')
 
     return exporter
+
+  @staticmethod
+  def readsDeviceLayouts(generator):
+    """Whether the kernels `generator` exports read the tensors' device
+    layouts (`ExportGenerator.DEVICE_LAYOUTS`).
+
+    Asked of what is registered rather than of an exporter it makes, unlike
+    the version: the layouts a kernel reads are settled when its ASTs are
+    optimized, before any exporter is made. An exporter class answers for
+    its instances; a factory function says so by carrying the attribute
+    itself, and one that does not carry it reads the host layouts. Nothing
+    registered, nothing read. Only `True` declares it, not whatever is
+    truthy: a stand-in that answers every attribute would otherwise.
+    """
+    return generator is not None and getattr(generator, 'DEVICE_LAYOUTS', False) is True
 
   def __init__(self, generator, cpp, arch, target, attrs=None, dataCache=None):
     super().__init__(cpp, arch, target, attrs, dataCache)

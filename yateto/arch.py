@@ -50,12 +50,22 @@ class Alignment(object):
   be laid out for a width the run was not configured for -- a kernel on the
   host reading a constant padded for a device would otherwise have to take
   the device's padding along with it.
+
+  `base`, in bytes, is what an element's storage starts on where that is
+  more than a column: the storage of one element is then rounded up to a
+  multiple of it (`alignedSize`), so that elements stored one after the
+  other each start there. None: an element starts as a column does, which
+  is what every layout did before a device layout rule could ask for more.
   """
 
-  def __init__(self, alignment, elementSize):
+  def __init__(self, alignment, elementSize, base=None):
     assert alignment % elementSize == 0
     self.alignment = alignment
     self.alignedReals = alignment // elementSize
+    if base is not None:
+      assert base % alignment == 0, 'an element starts on a multiple of a column\'s width'
+    self.base = base
+    self.baseReals = None if base is None else base // elementSize
 
   def alignedLower(self, index):
     return index - index % self.alignedReals
@@ -66,15 +76,83 @@ class Alignment(object):
   def checkAlignment(self, offset):
     return offset % self.alignedReals == 0
 
+  def alignedSize(self, reals):
+    """The storage of an element of `reals` reals: rounded up to the base an
+    element starts on, where there is one."""
+    if self.baseReals is None:
+      return reals
+    return reals + (self.baseReals - reals % self.baseReals) % self.baseReals
+
+  def startAlignment(self):
+    """What an element's storage starts on, in bytes."""
+    return self.alignment if self.base is None else self.base
+
   def __eq__(self, other):
     return (isinstance(other, Alignment) and self.alignment == other.alignment
-            and self.alignedReals == other.alignedReals)
+            and self.alignedReals == other.alignedReals and self.base == other.base)
 
   def __hash__(self):
-    return hash((self.alignment, self.alignedReals))
+    return hash((self.alignment, self.alignedReals, self.base))
 
   def __repr__(self):
-    return 'Alignment({} B, {} reals)'.format(self.alignment, self.alignedReals)
+    base = '' if self.base is None else ', base {} B'.format(self.base)
+    return 'Alignment({} B, {} reals{})'.format(self.alignment, self.alignedReals, base)
+
+
+class LayoutRule(object):
+  """How a build lays out its tensors for the device code generator that
+  states it: the columns of a tensor that aligns padded to `columns` bytes,
+  and the storage of each of its elements starting on `base` bytes.
+
+  A device's needs, applied to every tensor of the build, the host's
+  included: one layout for the host and the device, so that everything which
+  moves or sizes the data -- copies, offsets, allocations -- goes on reading
+  the generated constants it reads today. The kernels for the host take it
+  as given (`Architecture.cpuAlignment`). Only a tensor that asks for an
+  aligned layout follows it; one that does not stays as it is.
+
+  An exporter states one through `device_layout_rule(arch)`
+  (`ExportFactory.layoutRuleOf`), and a build opts into it by handing it to
+  its architecture (`Architecture.setLayoutRule`) before it declares a
+  tensor. Without one, a build is laid out as it always was.
+  """
+
+  KEYS = ('columns', 'base')
+
+  def __init__(self, columns, base):
+    for what, value in (('columns', columns), ('base', base)):
+      if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f'a layout rule\'s {what} is a number of bytes, got {value!r}.')
+    if base % columns != 0:
+      raise ValueError(f'a layout rule\'s base ({base} B) is a multiple of its columns '
+                       f'({columns} B): an element starts where a column may.')
+    self.columns = columns
+    self.base = base
+
+  @classmethod
+  def fromDict(cls, stated):
+    """The rule an exporter states as a mapping; refused by name where it
+    states a key this yateto does not know or leaves one out."""
+    if not isinstance(stated, dict) or set(stated) != set(cls.KEYS):
+      raise ValueError(f'a layout rule states exactly {", ".join(cls.KEYS)}; '
+                       f'got {stated!r}.')
+    return cls(stated['columns'], stated['base'])
+
+  def asDict(self):
+    return {'columns': self.columns, 'base': self.base}
+
+  def alignment(self, elementSize):
+    """What a layout that aligns aligns to under this rule."""
+    return Alignment(self.columns, elementSize, self.base)
+
+  def __eq__(self, other):
+    return isinstance(other, LayoutRule) and self.asDict() == other.asDict()
+
+  def __hash__(self):
+    return hash((self.columns, self.base))
+
+  def __repr__(self):
+    return 'LayoutRule(columns={} B, base={} B)'.format(self.columns, self.base)
 
 
 class Architecture(object):
@@ -135,6 +213,59 @@ class Architecture(object):
     self.host_name = self.host_name or self.name
 
     self.cacheline = cacheline or self.alignment
+
+    #: The device layout rule the build follows (`LayoutRule`), or None for
+    #: the layouts every build had before there was one.
+    self.layoutRule = None
+
+  def setLayoutRule(self, rule):
+    """Has the build lay out its tensors by `rule`; None for as before.
+
+    Set before the build declares a tensor and before `fixArchitectureGlobal`:
+    a layout is built when its tensor is declared, against what is fixed
+    then. Only a build with a device can have one, since it is a device's
+    rule; and the build has to generate its device kernels through an
+    exporter that states that very rule, which `Generator.generate` checks.
+    """
+    if rule is not None:
+      if not isinstance(rule, LayoutRule):
+        raise ValueError(f'a layout rule is a LayoutRule, not a {type(rule).__name__}.')
+      if not self.is_accelerator:
+        raise ValueError(f'{self.name} is a build for the host alone; a device layout rule is '
+                         f'for a build with a device.')
+      if rule.base % self.datatype.size() != 0 or rule.columns % self.datatype.size() != 0:
+        raise ValueError(f'{rule} does not hold whole {self.datatype} values.')
+    self.layoutRule = rule
+
+  def layoutAlignment(self):
+    """What the layouts of this build align to: the rule's width where the
+    build follows a device layout rule, and this architecture otherwise, as
+    every build did."""
+    if self.layoutRule is None:
+      return self
+    return self.layoutRule.alignment(self.datatype.size())
+
+  def cpuAlignment(self):
+    """The width the generators of the host kernels may take an operand to be
+    aligned to.
+
+    This architecture's own where its layouts align to it -- in a build with a
+    device, the device's width, a multiple of the host's so far. Under a
+    device layout rule the layouts align to the rule's columns, which are
+    narrower than the host's vectors, and the host's width (`hostAlignment`)
+    is what an operand has to be aligned to for a vector instruction of the
+    host to take it so.
+    """
+    return self if self.layoutRule is None else self.hostAlignment
+
+  def alignedSize(self, reals):
+    """The storage of an element of `reals` reals: as many, since an element
+    starts as a column does without a device layout rule."""
+    return reals
+
+  def startAlignment(self):
+    """What an element's storage starts on, in bytes."""
+    return self.alignment
 
   def setTmpStackLimit(self, tmpStackLimit):
     self._tmpStackLimit = tmpStackLimit
@@ -293,7 +424,10 @@ def getHeterogeneousArchitectureIdentifiedBy(host_arch, device_arch, device_back
                       host_alignment=host_alignment)
 
 
-def useArchitectureIdentifiedBy(host_arch, device_arch=None, device_backend=None):
+def useArchitectureIdentifiedBy(host_arch, device_arch=None, device_backend=None, layoutRule=None):
+  """The architecture, fixed for the layouts declared from here on; with
+  `layoutRule`, a build that follows that device layout rule
+  (`Architecture.setLayoutRule`)."""
   if not (device_arch or device_backend):
     arch = getArchitectureIdentifiedBy(host_arch)
 
@@ -303,7 +437,8 @@ def useArchitectureIdentifiedBy(host_arch, device_arch=None, device_backend=None
     raise ValueError(f'given an incomplete set of input parameters: '
                      f'{host_arch}, {device_arch}, {device_backend}')
 
-  MemoryLayout.setAlignmentArch(arch)
+  arch.setLayoutRule(layoutRule)
+  fixArchitectureGlobal(arch)
   return arch
 
 HostArchDefinition = namedtuple('HostArchDefinition', 'archname precision alignment prefetch')
@@ -355,4 +490,8 @@ def deriveArchitecture(host_def: HostArchDefinition, device_def: Union[DeviceArc
                         cacheline=cacheline)
 
 def fixArchitectureGlobal(arch):
-  MemoryLayout.setAlignmentArch(arch)
+  """Has the layouts declared from here on align as `arch` lays out its
+  tensors: to the architecture itself, or to its device layout rule's width
+  where it follows one (`Architecture.layoutAlignment`)."""
+  layoutAlignment = getattr(arch, 'layoutAlignment', None)
+  MemoryLayout.setAlignmentArch(arch if layoutAlignment is None else layoutAlignment())

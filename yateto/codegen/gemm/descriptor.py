@@ -173,7 +173,8 @@ class GemmQuery(collections.namedtuple('GemmQuery', _QUERY_FIELDS)):
     rangesB = (n, k) if descr.transB else (k, n)
     return cls(
       arch=str(arch.name).replace('-', '_'),
-      alignedReals=int(arch.alignedReals),
+      alignedReals=int(arch.cpuAlignment().alignedReals if hasattr(arch, 'cpuAlignment')
+                       else arch.alignedReals),
       m=[int(m.start), int(m.stop)],
       n=[int(n.start), int(n.stop)],
       k=[int(k.start), int(k.stop)],

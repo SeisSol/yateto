@@ -448,6 +448,21 @@ class Generator(object):
     deviceLayouts = lambda target: (target == 'gpu' and
                                     ExportFactory.readsDeviceLayouts(routine_exporters.get(target)))
 
+    # A build whose tensors are laid out by a device layout rule follows the
+    # rule of its device code generator, and of no other: the rule is what
+    # that generator reads its operands in, and the host, which shares the
+    # layouts, is laid out for it. A build with a generator that states none
+    # -- gemmforge, chainforge, no exporter at all -- keeps the layouts there
+    # always were.
+    rule = getattr(self._arch, 'layoutRule', None)
+    if rule is not None:
+      stated = ExportFactory.layoutRuleOf(routine_exporters.get('gpu'), self._arch)
+      if stated != rule:
+        raise ValueError(
+          f'The tensors of this build are laid out by {rule}, and its device code generator '
+          f'states {"no rule" if stated is None else stated}: a build follows the device '
+          f'layout rule of the generator that reads its device kernels, and only that one.')
+
     print('Deducing indices...')
     for kernel in self._kernels:
       kernel.prepareUntilUnitTest(self._arch)

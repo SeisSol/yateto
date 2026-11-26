@@ -807,9 +807,13 @@ class ExportGenerator:
     ahead of the time loop -- so an exporter that does not read one builds the
     kernel it built before, which is correct. Being among `attrs` is what
     lists a key as safe to ignore: a reader skips the ones it does not know.
-  - what an exporter declares about itself -- `DEVICE_LAYOUTS` -- which an
-    exporter that predates it does not declare, and yateto then treats it as
-    it treated every exporter before.
+  - what an exporter declares about itself -- `DEVICE_LAYOUTS`, and with it
+    the device layout rule it states (`device_layout_rule`) -- which an
+    exporter that predates them does not declare, and yateto then treats it
+    as it treated every exporter before. A rule is only followed by a build
+    that opts into it, and its layouts reach the exporter in the fields every
+    layout does; a stride the rule makes differ from the stored size of an
+    element is stated in `binding`.
 
   An attribute that changes what the stored numbers *mean* -- a scale, a
   storage precision, an inner layout -- cannot travel that way, since an
@@ -979,6 +983,36 @@ class ExportFactory(KernelFactory):
     """
     return generator is not None and getattr(generator, 'DEVICE_LAYOUTS', False) is True
 
+  @staticmethod
+  def layoutRuleOf(generator, arch):
+    """The device layout rule `generator` states for `arch` (`LayoutRule`),
+    or None.
+
+    Stated through `device_layout_rule(arch)`, a mapping with `columns` and
+    `base` in bytes, beside `DEVICE_LAYOUTS`; asked of what is registered, as
+    that is. An exporter that does not read device layouts states none, and
+    neither does one without the method or one whose method answers None. A
+    mapping with a key this yateto does not know is refused by name rather
+    than read in part.
+
+    Stating a rule does not make a build follow it: a build opts in by
+    handing the rule to its architecture (`Architecture.setLayoutRule`).
+    """
+    if not ExportFactory.readsDeviceLayouts(generator):
+      return None
+    state = getattr(generator, 'device_layout_rule', None)
+    if state is None:
+      return None
+    stated = state(arch)
+    if stated is None:
+      return None
+    from ..arch import LayoutRule
+    try:
+      return LayoutRule.fromDict(stated)
+    except ValueError as error:
+      raise ValueError(f'{getattr(generator, "__name__", generator)} states a device layout '
+                       f'rule yateto cannot read: {error}') from None
+
   def __init__(self, generator, cpp, arch, target, attrs=None, dataCache=None):
     super().__init__(cpp, arch, target, attrs, dataCache)
     self.generator = generator
@@ -1107,17 +1141,35 @@ class ExportFactory(KernelFactory):
     Every key, with its default where it does not apply, so that the far side
     reads one shape for every mode rather than a different one per formula.
     `'runtime'` is a kernel argument: the struct has a member for it.
+
+    The default stride is the stored size of one element, which the far side
+    reads off the storage the description states -- the box, or the entries.
+    Under a device layout rule an element's storage is rounded up past that
+    (`MemoryLayout.roundsElements`), and the stride is then stated, as the
+    number it is.
     """
     element = elementAddressing(BatchedOperationsAux.deduce_addresing(desc))
     if element is None:
       return None
+    stride = element.stride
+    if stride is None and element.mode in (AddressingMode.STRIDED, AddressingMode.INDEXED):
+      storage = ExportFactory._storageOf(desc.memoryLayout)
+      if storage.roundsElements():
+        stride = int(storage.requiredReals())
     spelled = lambda value: str(RUNTIME) if value is RUNTIME else value
     return {
-      'stride': spelled(element.stride),
+      'stride': spelled(stride),
       'offset': element.offset,
       'slots': element.slots,
       'slot': spelled(element.slot),
     }
+
+  @staticmethod
+  def _storageOf(memoryLayout):
+    """The layout of the storage a view, or a view of a view, is a window into."""
+    while isinstance(memoryLayout, MemoryLayoutView):
+      memoryLayout = memoryLayout.base
+    return memoryLayout.storage()
 
   @staticmethod
   def _residence(desc):

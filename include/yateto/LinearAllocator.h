@@ -15,9 +15,9 @@ public:
 
   T* allocate(size_t size) {
       assert(isInit && "YATETO: Temporary-Memory manager hasn't been initialized");
-      int currentByteCount = byteCount;
+      const std::size_t offset = byteCount;
       byteCount += size;
-      return &userSpaceMem[currentByteCount];
+      return userSpaceMem + offset;
   }
 
   void free() {

@@ -81,6 +81,19 @@ class FindTensors(Visitor):
       return {}
     return {node.name(): node.tensor}
 
+class UseDeviceLayouts(Visitor):
+  """Marks every tensor an AST reads to be read as the device holds it.
+
+  For the kernels of a generator that reads device layouts
+  (`ExportGenerator.DEVICE_LAYOUTS`); an occurrence reads the host layout
+  otherwise. Before anything asks a node for its layout, because the layouts
+  of the intermediate results are derived from those of the operands, and the
+  kernel is generated against what those say.
+  """
+
+  def visit_IndexedTensor(self, node):
+    node.onDevice = True
+
 class FindIndexPermutations(Visitor):
   class Variant(object):
     def __init__(self, cost, choices):

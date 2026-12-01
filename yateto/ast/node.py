@@ -276,6 +276,11 @@ class IndexedTensor(Node):
     super().__init__()
     self.tensor = tensor
     self.indices = Indices(indexNames, self.tensor.shape())
+    #: Whether this occurrence reads the tensor as the device holds it
+    #: (`Tensor.deviceLayout`) rather than as the host does. Set for every
+    #: tensor of a kernel whose generator reads device layouts, before the
+    #: kernel is optimized (`UseDeviceLayouts`).
+    self.onDevice = False
 
   def nonZeroFlops(self):
     return 0
@@ -290,10 +295,11 @@ class IndexedTensor(Node):
     return self.tensor.name()
 
   def memoryLayout(self):
-    return self.tensor.memoryLayout()
+    return self.tensor.layoutFor(self.onDevice)
 
   def __deepcopy__(self, memo):
     it = IndexedTensor(self.tensor, str(self.indices))
+    it.onDevice = self.onDevice
     if self._eqspp is not None:
       it._eqspp = self._eqspp.copy()
     return it

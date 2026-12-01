@@ -127,6 +127,21 @@ class MemoryLayout(ABC):
   def shape(self):
     return self._shape
 
+  def _elementReals(self, reals, aligned):
+    """The storage of one element whose entries take `reals`: rounded up to
+    what an element starts on, where this layout aligns and its alignment
+    asks an element to start further apart than a column
+    (`Alignment.alignedSize`, a device layout rule's base)."""
+    if not aligned or self._alignmentArch is None:
+      return reals
+    size = getattr(self._alignmentArch, 'alignedSize', None)
+    return reals if size is None else size(reals)
+
+  def roundsElements(self):
+    """Whether an element's storage is longer than its entries take: rounded
+    up to what an element starts on (`_elementReals`)."""
+    return False
+
   @abstractmethod
   def address(self, entry):
     pass
@@ -401,13 +416,19 @@ class DenseMemoryLayout(MemoryLayout):
   def bboxi(self, dim):
     return self._bbox[dim]
 
-  def requiredReals(self):
+  def _entryReals(self):
     if len(self._bbox) == 0:
       return 1
     # Over every axis rather than the last one: the axis that reaches
     # furthest is the one with the largest extent-times-stride, and which
     # axis that is depends on the order the layout puts them in.
     return max(rng.size() * stride for rng, stride in zip(self._bbox, self._stride))
+
+  def requiredReals(self):
+    return self._elementReals(self._entryReals(), self._range0 is not None)
+
+  def roundsElements(self):
+    return self.requiredReals() != self._entryReals()
 
   def addressString(self, indices, I = None, Z = None, prefix='_', offsets=()):
     if len(self._bbox) == 0:
@@ -497,7 +518,10 @@ class DenseMemoryLayout(MemoryLayout):
     return MemoryLayoutView(self, index, start, end)
 
   def __eq__(self, other):
-    return self._stride == other._stride and self._bbox == other._bbox and self._stride == other._stride
+    # and as long: under a device layout rule an element's storage can be
+    # rounded past its last entry, which the box and the strides do not show
+    return self._stride == other._stride and self._bbox == other._bbox and self._stride == other._stride \
+       and self.requiredReals() == other.requiredReals()
 
   def __str__(self):
     return '{}(shape: {}, bounding box: {}, stride: {})'.format(type(self).__name__, self._shape, self._bbox, self._stride)
@@ -574,7 +598,10 @@ class CSCMemoryLayout(MemoryLayout):
       self._colPtr[j] = len(nonzeros)
 
   def requiredReals(self):
-    return len(self._rowIndex)
+    return self._elementReals(len(self._rowIndex), self.aligned)
+
+  def roundsElements(self):
+    return self.requiredReals() != len(self._rowIndex)
 
   def bbox(self):
     return self._bbox
@@ -747,7 +774,10 @@ class PatternMemoryLayout(MemoryLayout):
     self._nonzeros = list(nonzeros)
 
   def requiredReals(self):
-    return len(self._nonzeros)
+    return self._elementReals(len(self._nonzeros), self.aligned)
+
+  def roundsElements(self):
+    return self.requiredReals() != len(self._nonzeros)
 
   def isSparse(self):
     return True

@@ -1153,6 +1153,141 @@ class ExportFactory(KernelFactory):
     return [ExportFactory._ints(rng.start for rng in box),
             ExportFactory._ints(rng.stop for rng in box)]
 
+  @staticmethod
+  def _boxDifference(outer, inner):
+    """`outer` without `inner`, as boxes that do not overlap.
+
+    Both are lists of `(start, stop)`, one per axis. Axis by axis, what lies
+    before and what lies after `inner` on that axis is a box of its own, within
+    what the axes before it left; what is left after the last axis is the part
+    of `outer` that `inner` covers. A box without entries is no box.
+    """
+    if any(start >= stop for start, stop in outer):
+      return []
+    boxes = []
+    remaining = list(outer)
+    for axis in range(len(remaining)):
+      start, stop = remaining[axis]
+      lower = max(inner[axis][0], start)
+      upper = min(inner[axis][1], stop)
+      if lower >= upper:
+        # disjoint along this axis: all that is left lies outside
+        boxes.append(list(remaining))
+        return boxes
+      if start < lower:
+        boxes.append(remaining[:axis] + [(start, lower)] + remaining[axis + 1:])
+      if upper < stop:
+        boxes.append(remaining[:axis] + [(upper, stop)] + remaining[axis + 1:])
+      remaining[axis] = (lower, upper)
+    return boxes
+
+  @staticmethod
+  def _unwrittenBoxes(desc, declared):
+    """What an assignment to the occurrence `desc` leaves of it unwritten.
+
+    An operation runs over the box of the equivalent sparsity pattern of its
+    result (see `_logicalBox`), and an exporter writes that box and nothing
+    else. The host writes more: before it computes, it clears every address of
+    the result that the box leaves out (`zeroFill`), so that whoever reads the
+    tensor afterwards finds the zeros the assignment means there -- the
+    caller, or a later operation whose box reaches past this one. These are
+    the entries of that rest that a reader can reach, in the coordinates of
+    the occurrence, as boxes that do not overlap: those in the box of the
+    pattern the tensor declares (`declared`, in its own coordinates), which
+    holds the box of every operand that reads it, inside the shape of the
+    occurrence and where there is storage. The rows an aligned layout adds to
+    that box are left as they are, as is what it stores past the shape.
+
+    A temporary is read where the product is nonzero and nowhere else, an
+    operation whose pattern is empty runs over the storage (there is no box),
+    and an accumulation writes nothing of its own outside its box, so none of
+    them leave anything here; the caller asks for assignments to arguments.
+    """
+    eqspp = desc.eqspp
+    if desc.is_temporary or eqspp is None or eqspp.ndim == 0 or eqspp.count_nonzero() == 0:
+      return []
+    written = [(rng.start, rng.stop) for rng in BoundingBox.fromSpp(eqspp)]
+
+    # A view names a slice: peel it off to reach the storage, adding up the
+    # shift, as `_handleTensorDesc` does.
+    ml = desc.memoryLayout
+    shape = list(ml.shape())
+    offset = [0] * len(shape)
+    while isinstance(ml, MemoryLayoutView):
+      offset = list(ml.relidx(offset))
+      ml = ml.base
+    ml = ml.storage()
+
+    reach = None
+    if declared is not None and declared.ndim == len(offset):
+      if declared.count_nonzero() == 0:
+        return []
+      reach = [(rng.start - shift, rng.stop - shift)
+               for rng, shift in zip(BoundingBox.fromSpp(declared), offset)]
+
+    if isinstance(ml, DenseMemoryLayout):
+      stored = [(max(0, rng.start - shift), min(extent, rng.stop - shift))
+                for rng, shift, extent in zip(ml.bbox(), offset, shape)]
+      if reach is not None:
+        stored = [(max(start, lower), min(stop, upper))
+                  for (start, stop), (lower, upper) in zip(stored, reach)]
+      return ExportFactory._boxDifference(stored, written)
+
+    # A sparse storage keeps entries, not a box, and a box of zeros would
+    # address the ones it does not keep. Where it keeps none outside the
+    # written box, there is nothing to clear.
+    for entry in ml.entries(*[Range(0, extent) for extent in ml.shape()]):
+      logical = [index - shift for index, shift in zip(entry, offset)]
+      inside = all(0 <= index < extent for index, extent in zip(logical, shape))
+      if reach is not None:
+        inside = inside and all(lower <= index < upper for index, (lower, upper) in zip(logical, reach))
+      covered = all(start <= index < stop for index, (start, stop) in zip(logical, written))
+      if inside and not covered:
+        raise NotImplementedError(
+          f'{desc.name} is assigned the box {written} of it, which is all an '
+          f'exporter writes, and its storage ({ml.__class__.__name__}) keeps '
+          f'entries outside it: they would keep what they held before, where '
+          f'the host clears them, and the description has no way to clear the '
+          f'entries of a sparse storage alone.')
+    return []
+
+  def _result(self, var, desc, add, condition):
+    """The occurrence of the result `var` of an operation, described by `desc`.
+
+    For an assignment, after the zeros it owes outside the box it writes
+    (`_clearUnwritten`), as the host clears before it computes.
+    """
+    ref = self._handleTensorDesc(desc)
+    if not add:
+      # the pattern the tensor declares, which a view takes in its window
+      tensor = getattr(var.viewed(), 'tensor', None)
+      self._clearUnwritten(desc, ref, condition, tensor.spp() if tensor is not None else None)
+    return ref
+
+  def _clearUnwritten(self, desc, ref, condition, declared):
+    """The zeros an assignment to `desc` owes outside the box it writes.
+
+    One operation per box of `_unwrittenBoxes`, under the guard of the
+    assignment and before it: an assignment of zero, which a multilinear
+    states as one operand over no axis, broadcast over the box. `ref` is the
+    occurrence of the result, which the zeros take with its shift, so that
+    they land in the same slice.
+    """
+    for box in self._unwrittenBoxes(desc, declared):
+      self._emit({
+        'type': 'multilinear',
+        'result': dict(ref, bbox=[self._ints(start for start, _ in box),
+                                  self._ints(stop for _, stop in box)]),
+        'args': [self._scalarTensor(0.0)],
+        'condition': self._handleCondition(condition),
+        'permute': [[]],
+        'target': [[]],
+        'linear': {
+          'alpha': self._scalarTensor(1.0),
+          'add': False,
+        },
+      })
+
   def _scalarTensor(self, scalar):
     if isinstance(scalar, (int, float)): # TODO numpy types
       name = f'_scalar{self.scalarcounter}'
@@ -1267,7 +1402,7 @@ class ExportFactory(KernelFactory):
     } for var, version, polarity in guard.literals()]
 
   def create_Elementwise(self, node, result, arguments, condition, add, scalar, prefetchName, routineCache, gemm_cfg):
-    result = self._nodeTensor(result, node)
+    result = self._result(result, IndexedTensorDescription.fromNode(result, node), add, condition)
     preArgs = [self._nodeTensor(argument, term) for argument, term in zip(arguments, node)]
     # immediate (non-Node) operands have to be exported as scalars, not raw values
     args = [arg if isinstance(arg, dict) else self._scalarTensor(arg)
@@ -1288,7 +1423,7 @@ class ExportFactory(KernelFactory):
 
   def create_Reduction(self, node, result, arguments, condition, add, scalar, prefetchName, routineCache, gemm_cfg):
     assert len(arguments) == 1
-    result = self._nodeTensor(result, node)
+    result = self._result(result, IndexedTensorDescription.fromNode(result, node), add, condition)
     argnodes = [self._nodeTensor(arguments[0], node.term())]
 
     description = {
@@ -1309,19 +1444,23 @@ class ExportFactory(KernelFactory):
     # NOTE: no transposition flags. Which axis of an operand goes where is
     #       already in `target`, and a flag saying it again could disagree.
     argnodes = [self._nodeTensor(arguments[0], node[0]), self._nodeTensor(arguments[1], node[1])]
-    return self.handleLinear(self._nodeTensor(result, node), argnodes, condition, add, scalar)
+    dest = self._result(result, IndexedTensorDescription.fromNode(result, node), add, condition)
+    return self.handleLinear(dest, argnodes, condition, add, scalar)
 
 
   def create_Permute(self, node, result, arguments, condition, add, scalar, prefetchName, routineCache, gemm_cfg):
     term = arguments[0]
-    return self.handleLinear(self._varTensor(result, node.indices), [self._varTensor(term, node.term().indices)], condition, add, scalar)
+    dest = self._result(result, IndexedTensorDescription.fromVar(result, node.indices), add, condition)
+    return self.handleLinear(dest, [self._varTensor(term, node.term().indices)], condition, add, scalar)
 
   def create_Broadcast(self, node, result, arguments, condition, add, scalar, prefetchName, routineCache, gemm_cfg):
     term = arguments[0]
-    return self.handleLinear(self._varTensor(result, node.indices), [self._varTensor(term, node.term().indices)], condition, add, scalar)
+    dest = self._result(result, IndexedTensorDescription.fromVar(result, node.indices), add, condition)
+    return self.handleLinear(dest, [self._varTensor(term, node.term().indices)], condition, add, scalar)
 
   def simple(self, result, term, condition, add, scalar, routineCache, gemm_cfg):
-    return self.handleLinear(self._varTensor(result, self._indices(result)), [self._varTensor(term, self._indices(term))], condition, add, scalar)
+    dest = self._result(result, IndexedTensorDescription.fromVar(result, self._indices(result)), add, condition)
+    return self.handleLinear(dest, [self._varTensor(term, self._indices(term))], condition, add, scalar)
 
   def getIndices(self, dest, ops):
     if dest is None:

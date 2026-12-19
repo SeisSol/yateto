@@ -112,6 +112,34 @@ class TestEinsumBuilding:
         assert isinstance(expr, Einsum)
         assert len(expr) == 3
 
+    def test_mul_leaves_its_operands_alone(self, square_tensors):
+        # A product held in a variable may be a factor of several others; each
+        # of them flattens into a node of its own, and the variable stays what
+        # it was. Extended in place, it took on the factors of every later
+        # product -- every use of it, in every expression, then read all of them.
+        A, B, C = (square_tensors[name] for name in "ABC")
+        D = Tensor("D", (square_tensors["N"], square_tensors["N"]))
+        shared = A["ij"] * B["jk"]
+        first = shared * C["kl"]
+        second = D["mi"] * shared
+        assert [child.name() for child in shared] == ["A", "B"]
+        assert [child.name() for child in first] == ["A", "B", "C"]
+        assert [child.name() for child in second] == ["D", "A", "B"]
+
+    def test_scaled_reuse_of_a_product(self):
+        # The pattern that showed it: one product of scalars, reused as the
+        # common factor of the terms of a polynomial.
+        g = Tensor("g", ())
+        x = Tensor("x", (4,))
+        y = Tensor("y", ())
+        gg = g[""] * g[""]
+        terms = [3.0 * (gg * x["l"]), -3.0 * gg, 6.0 * ((gg * y[""]) * x["l"])]
+        assert [child.name() for child in gg] == ["g", "g"]
+        products = [term.scaledTerm() for term in terms]
+        assert [child.name() for child in products[0]] == ["g", "g", "x"]
+        assert products[1] is gg
+        assert [child.name() for child in products[2]] == ["g", "g", "y", "x"]
+
 
 # ---------------------------------------------------------------------------
 # Scaling: Elementwise(Mul) with a rank-0 operand - via ``*`` with a float/int
@@ -194,6 +222,20 @@ class TestAddBuilding:
         expr = A["ij"] + B["ij"] + C["ij"]
         assert isinstance(expr, Accumulate) and expr.optype == ops.Add()
         assert len(expr) == 3
+
+    def test_add_leaves_its_operands_alone(self, square_tensors):
+        # as test_mul_leaves_its_operands_alone, for sums: a sum in a variable,
+        # reused, keeps its terms, and each use flattens into a node of its own
+        A, B, C = (square_tensors[name] for name in "ABC")
+        D = Tensor("D", (square_tensors["N"], square_tensors["N"]))
+        shared = A["ij"] + B["ij"]
+        first = shared + C["ij"]
+        second = D["ij"] + shared
+        third = shared - C["ij"]
+        assert [child.name() for child in shared] == ["A", "B"]
+        assert [child.name() for child in first] == ["A", "B", "C"]
+        assert [child.name() for child in second] == ["D", "A", "B"]
+        assert len(third) == 3 and len(shared) == 2
 
     def test_sub_via_neg(self, square_tensors):
         A, B = square_tensors["A"], square_tensors["B"]

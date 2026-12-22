@@ -880,6 +880,13 @@ class ExportGenerator:
   #:    layouts are also described now, by their entries, rather than refused.
   INTERFACE_VERSION = 8
 
+  #: The oldest version a kernel is still sent in, to an exporter that speaks
+  #: no newer one. What version 8 added, a kernel may well make no use of: a
+  #: binding that is the default everywhere is what version 7 has no word for
+  #: because it knew no other. Such a kernel is sent as version 7 had it. One
+  #: that states a binding is refused, by the name of the tensor.
+  OLDEST_VERSION = 7
+
   #: Whether the kernels this exporter generates for the device read the
   #: tensors as the device holds them (`Tensor.deviceLayout`) rather than as
   #: the host does (`Tensor.memoryLayout`).
@@ -957,16 +964,26 @@ class ExportFactory(KernelFactory):
     # An exporter that predates the field speaks the first one. A newer
     # exporter is fine -- the fields it knows and this yateto does not send
     # simply do not appear -- but an older one drops the ones it needs.
-    spoken = getattr(exporter, 'INTERFACE_VERSION', 1)
-    if spoken < ExportGenerator.INTERFACE_VERSION:
+    # Whether a kernel needs what came after the oldest version sent is seen
+    # once it is described (`post_generate`).
+    if ExportFactory._spoken(exporter) < ExportGenerator.OLDEST_VERSION:
       raise RuntimeError(
-        f'routine exporter {exporter.__class__.__name__} speaks interface '
-        f'version {spoken}, this yateto sends '
-        f'{ExportGenerator.INTERFACE_VERSION}. See the changelog on '
+        f'{ExportFactory._speaks(exporter)}, this yateto sends '
+        f'{ExportGenerator.INTERFACE_VERSION}, and nothing before '
+        f'{ExportGenerator.OLDEST_VERSION}. See the changelog on '
         f'ExportGenerator for what each version added and what an exporter '
         f'ignoring it gets wrong. Update the exporter rather than this check.')
 
     return exporter
+
+  @staticmethod
+  def _spoken(exporter):
+    return getattr(exporter, 'INTERFACE_VERSION', 1)
+
+  @staticmethod
+  def _speaks(exporter):
+    return (f'routine exporter {exporter.__class__.__name__} speaks interface '
+            f'version {ExportFactory._spoken(exporter)}')
 
   @staticmethod
   def readsDeviceLayouts(generator):
@@ -1068,14 +1085,34 @@ class ExportFactory(KernelFactory):
     return offerings
 
   def post_generate(self, routine_cache):
-    self.generator.add_kernel({
+    description = {
       'version': ExportGenerator.INTERFACE_VERSION,
       # dict order is insertion order, and a tensor is inserted the first
       # time an operation names it, so this is the order they are met in
       'tensors': list(self.tensors.values()),
       'operations': self.operations,
-    })
+    }
+    if self._spoken(self.generator) < ExportGenerator.INTERFACE_VERSION:
+      description = self._inVersionSeven(description)
+    self.generator.add_kernel(description)
     self.generator.generate(self._cpp, routine_cache)
+
+  #: What a tensor states whose formula says all there is to know.
+  DEFAULT_BINDING = {'stride': None, 'offset': 0, 'slots': 1, 'slot': 0}
+
+  def _inVersionSeven(self, description):
+    """The same kernel, for an exporter that does not know of bindings."""
+    tensors = []
+    for tensor in description['tensors']:
+      # an index list is a formula of version 8 also where its numbers are the default
+      indexed = (tensor['addressing'] or '').startswith('i')
+      if indexed or tensor['binding'] not in (None, self.DEFAULT_BINDING):
+        raise RuntimeError(
+          f'{self._speaks(self.generator)}, which has no word for where '
+          f'{tensor["name"]} is: at {tensor["addressing"]!r} with '
+          f'{tensor["binding"]}. That takes version 8.')
+      tensors.append({key: value for key, value in tensor.items() if key != 'binding'})
+    return {**description, 'version': 7, 'tensors': tensors}
 
   def _emit(self, description):
     if description['condition'] is None:

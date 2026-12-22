@@ -25,4 +25,15 @@
 
 #define YATETO_HOSTDEVICE YATETO_HOST YATETO_DEVICE
 
+// Defined where a marked function has to bring the tables it reads. nvcc
+// compiles a marked function for the device as well as soon as anything calls
+// it, host code included, and there it knows the static constexpr data of a
+// class at a constant index only: "identifier is undefined in device code". So
+// a marked function that reads a table at an index known at run time repeats
+// the table under this macro, in its own scope. The host reads the one of the
+// class.
+#if defined(__CUDA_ARCH__)
+#define YATETO_LOCAL_TABLES
+#endif
+
 #endif // YATETO_MARKER_H_

@@ -203,6 +203,9 @@ class Cpp:
   def PPIfndef(self, name):
     return PPIfBlock(self, name, 'ifndef')
 
+  def PPIfdef(self, name):
+    return PPIfBlock(self, name, 'ifdef')
+
   def PPIf(self, name):
     return PPIfBlock(self, name, 'if')
 

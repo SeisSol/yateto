@@ -231,6 +231,28 @@ class TestDeviceMarkersOnData:
                    and ' = ' in declaration:
                     pytest.fail(f'{name} marks a datum: {declaration}')
 
+    def test_marked_functions_repeat_the_tables_they_read(self, tmp_path, arch):
+        """nvcc's pass for the device does not know the tables of a class at an
+        index known at run time (see yateto/Marker.h)."""
+        files = generate(tmp_path, self.build, arch)
+        tables = 0
+        for name in ('tensor.h', 'kernel.h'):
+            lines = [line.strip() for line in files[name].splitlines()]
+            for position, line in enumerate(lines):
+                read = re.fullmatch(r'return (\w+)\[.*\];', line)
+                start = max((i for i in range(position) if lines[i].endswith('{')), default=0)
+                if read is None or 'YATETO_HOSTDEVICE' not in lines[start] or read[1] == 'data':
+                    continue
+                local, = [other for other in lines[start:position] if f' {read[1]}[] = ' in other]
+                assert lines[lines.index(local, start) - 1] == '#ifdef YATETO_LOCAL_TABLES'
+                assert lines[lines.index(local, start) + 1] == '#endif'
+                # the one of the class says the same
+                of_class = [other for other in lines[:start] if f' {read[1]}[] = ' in other][-1]
+                assert local.split(' = ')[1] == of_class.split(' = ')[1]
+                tables += 1
+        # the sizes of dQ, and what fam counts of its members
+        assert tables == 1 + 6
+
     @pytest.mark.skipif(shutil.which('nvcc') is None, reason='needs nvcc')
     @pytest.mark.parametrize('use', [
         # the sizes, on the device
@@ -239,7 +261,14 @@ class TestDeviceMarkersOnData:
         '}\n',
         # a family of kernels, on the host
         'void run(yateto::kernel::fam& krnl, unsigned i) { krnl.execute(i); }\n',
-    ])
+        # what is known of the members at an index that is not, on the device and on the host
+        '__global__ void touch(unsigned i, unsigned long* out) {\n'
+        '  out[0] = yateto::tensor::dQ::size(i) + yateto::kernel::fam::nonZeroFlops(i);\n'
+        '}\n',
+        'unsigned long count(unsigned i) {\n'
+        '  return yateto::tensor::dQ::size(i) + yateto::kernel::fam::nonZeroFlops(i);\n'
+        '}\n',
+    ], ids=['sizes', 'execute', 'tables-device', 'tables-host'])
     def test_the_headers_compile_as_cuda(self, tmp_path, arch, use):
         gen = tmp_path / 'gen'
         gen.mkdir()

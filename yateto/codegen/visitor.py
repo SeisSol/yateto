@@ -32,8 +32,12 @@ INLINE = 'inline'
 MODIFIERS = '{} {} {}'.format(HOSTDEVICE, CONSTEXPR, STATIC)
 # For data, not functions. An execution space is a property of code: nvcc
 # refuses one on a variable ("memory qualifier on data member is not
-# allowed"), and a constexpr datum needs none to be read on either side.
+# allowed"), and a constexpr datum needs none to be read on either side, a
+# table at a constant index only (see LOCAL_TABLES).
 DATA_MODIFIERS = '{} {}'.format(CONSTEXPR, STATIC)
+#: Defined (yateto/Marker.h) where a marked function repeats the table that it
+#: reads at an index known at run time.
+LOCAL_TABLES = 'YATETO_LOCAL_TABLES'
 STATIC_INLINE = '{} {} {}'.format(HOSTDEVICE, STATIC, INLINE)
 HOSTDEVICE_INLINE = '{} {}'.format(HOSTDEVICE, INLINE)
 #: Alignment floor, for the image and for every entry in it.
@@ -686,13 +690,16 @@ class OptimizedKernelGenerator(KernelGenerator):
 
     with header.Namespace(self.NAMESPACE):
       with header.Struct(name):
+        # what the constants of the struct are, by their names
+        constantValues = {}
         def addConst(name, attrcall):
+          constantValues[name] = formatArray([attrcall(kernelOutline) if kernelOutline else 0 for kernelOutline in kernelOutlines])
           header('{} {} const {}{} = {};'.format(
             DATA_MODIFIERS,
             self._arch.ulongTypename,
             name,
             brackets,
-            formatArray([attrcall(kernelOutline) if kernelOutline else 0 for kernelOutline in kernelOutlines])
+            constantValues[name]
           ))
 
         addConst(self.NONZEROFLOPS_NAME, lambda ko: ko.nonZeroFlops)
@@ -716,12 +723,8 @@ class OptimizedKernelGenerator(KernelGenerator):
         addConst(self.OUTBOUND_BYTES_NAME, lambda ko: ko.outBytes)
 
         # tmp mem required by a kernel(s)
+        addConst(self.TEMP_MEM_REQUIRED_NAME, lambda ko: ko.tmp_mem_size)
         tmp_mem_list = [kernelOutline.tmp_mem_size if kernelOutline else 0 for kernelOutline in kernelOutlines]
-        header('{} {} const {}{} = {};'.format(DATA_MODIFIERS,
-                                               self._arch.ulongTypename,
-                                               self.TEMP_MEM_REQUIRED_NAME,
-                                               brackets,
-                                               formatArray(tmp_mem_list)))
 
         header('{} {} const {} = {};'.format(DATA_MODIFIERS,
                                              self._arch.ulongTypename,
@@ -914,6 +917,9 @@ class OptimizedKernelGenerator(KernelGenerator):
           with header.Function(funName, args, f'{MODIFIERS} {self._arch.ulongTypename}'):
             if boundsCheck is not None:
               header(boundsCheck)
+              with header.PPIfdef(LOCAL_TABLES):
+                header('{} {} {}[] = {};'.format(
+                  CONSTEXPR, self._arch.ulongTypename, function, constantValues[function]))
             header(f'return {function}{indexer};')
 
     for index, kernelOutline in enumerate(kernelOutlines):
@@ -1718,6 +1724,8 @@ class InitializerGenerator(object):
               if len(groupSize) == 0:
                 header('return {};'.format(self.SIZE_NAME))
               else:
+                with header.PPIfdef(LOCAL_TABLES):
+                  self._sizes(header, '', tensors, groupSize, static=False)
                 header('return {}[{}({})];'.format(self.SIZE_NAME, self.INDEX_FUN_NAME, ', '.join(args)))
             if len(groupSize) > 0:
               header('template<typename T>')
@@ -1894,9 +1902,12 @@ class InitializerGenerator(object):
 
   def _tensor(self, cpp, name, tensors, groupSize, declarationOnly):
     shape = {group: tensor.shape() for group,tensor in tensors.items()}
-    size = {group: [tensor.memoryLayout().requiredReals()] for group,tensor in tensors.items()}
     self._array(cpp, self._numberType, name + self.SHAPE_NAME, shape, groupSize, declarationOnly)
-    self._array(cpp, self._numberType, name + self.SIZE_NAME, size, groupSize, declarationOnly, alwaysArray=False)
+    self._sizes(cpp, name, tensors, groupSize, declarationOnly)
+
+  def _sizes(self, cpp, name, tensors, groupSize, declarationOnly=False, static=True):
+    size = {group: [tensor.memoryLayout().requiredReals()] for group,tensor in tensors.items()}
+    self._array(cpp, self._numberType, name + self.SIZE_NAME, size, groupSize, declarationOnly, alwaysArray=False, static=static)
 
   def _init(self, cpp, baseName, baseNameWithoutNamespace, name, tensors, declarationOnly):
     groupSize = self._groupSize[baseName]

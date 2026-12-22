@@ -194,9 +194,13 @@ class Eigen(BLASlike):
     return (cols,rows) if trans else (rows,cols)
 
   def align(self, ld, allow):
+    # The width the host kernels may take an aligned operand to have: the
+    # run's own, or the host's under a device layout rule
+    # (`Architecture.cpuAlignment`).
+    width = self._arch.cpuAlignment() if hasattr(self._arch, 'cpuAlignment') else self._arch
     aligned = 'Unaligned'
-    if self._arch.checkAlignment(ld) and self._arch.alignment in [16,32,64,128] and allow:
-      aligned = f'Aligned{self._arch.alignment}'
+    if width.checkAlignment(ld) and width.alignment in [16,32,64,128] and allow:
+      aligned = f'Aligned{width.alignment}'
     return aligned
 
   def matrixType(self, prec, dims, ld, aligned):
@@ -265,6 +269,20 @@ class CodeGenerator(GemmTool):
     return self._is_internal
 
 
+def _refusedUnderRule(arch, alignedA, alignedC):
+  """Whether LIBXSMM is kept off a GEMM: under a device layout rule, wherever
+  A or C is not aligned to the host's width.
+
+  The rule pads the columns of a layout to less than the host's vectors, and
+  LIBXSMM does not take such operands; PSpaMM and the generic code do, and
+  the collection falls through to them. The flags are the host's
+  (`gemm.Description` asks them of `Architecture.cpuAlignment`), so a sparse
+  A, which is not taken to be aligned for the host, keeps LIBXSMM off too. A
+  build without a rule refuses nothing here.
+  """
+  return getattr(arch, 'layoutRule', None) is not None and not (alignedA and alignedC)
+
+
 class LIBXSMM_JIT(CodeGenerator):
   def __init__(self, arch, cmd: str = 'libxsmm_gemm_generator', threshold: int = 128):
     super().__init__('libxsmm_jit',
@@ -291,6 +309,8 @@ class LIBXSMM_JIT(CodeGenerator):
     # See e.g. here:
     # https://libxsmm.readthedocs.io/en/latest/libxsmm_qna/#what-is-a-small-matrix-multiplication
     # https://github.com/hfp/libxsmm/issues/396#issuecomment-674741063
+    if _refusedUnderRule(self._arch, alignedA, alignedC):
+      return False
     return self.archSupported() and sparseA.dense and sparseB.dense and (not transA) and alpha == 1.0 and beta in [0.0, 1.0] and target == 'cpu' and self._equalType(datatypeA, datatypeB, datatypeC) # TODO: no, there's more
 
 class LIBXSMM(CodeGenerator):
@@ -308,6 +328,8 @@ class LIBXSMM(CodeGenerator):
     # the rows of the GEMM: it rejects entries outside them, and could not
     # step over their values either.
     if sparseA.outside or sparseB.outside:
+      return False
+    if _refusedUnderRule(self._arch, alignedA, alignedC):
       return False
     return self.archSupported() and not (sparseA and sparseB) and (not transA and not transB) and alpha == 1.0 and beta in [0.0, 1.0] and target == 'cpu' and (self._equalType(datatypeA, datatypeB, datatypeC) or (self._equalType(datatypeA, datatypeB, datatypeC, (Datatype.I16,)) and not sparseA and not sparseB))
 
@@ -350,7 +372,10 @@ class PSpaMM(CodeGenerator):
     # columns, and move_register_block() raises NotImplementedError otherwise,
     # but for an A whose values it builds in, which it lays out itself.
     baked = self.bakes(sparseA)
-    vectorTile = (self._arch.alignedReals, 1)
+    # whole vectors of the host: under a device layout rule the layouts'
+    # columns are narrower than that (`Architecture.cpuAlignment`)
+    width = self._arch.cpuAlignment() if hasattr(self._arch, 'cpuAlignment') else self._arch
+    vectorTile = (width.alignedReals, 1)
     if not baked and not sparseA.respects(vectorTile):
       return False
     alignment = (not sparseA.dense) and (alignedA or baked) \

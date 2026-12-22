@@ -1,6 +1,7 @@
 from ...ast.indices import BoundingBox, Range
 from ...gemm_configuration import Sparsity
 from ..common import TensorDescription
+from ...memory import DenseMemoryLayout, MemoryLayoutView
 from .generic import Generic
 from .gemmgen import GemmGen
 
@@ -53,15 +54,31 @@ class Description(object):
     self.alignedA = alignedStartA and not transA and self.leftTerm.memoryLayout.alignedStride()
     self.alignedC = alignedStartC and self.result.memoryLayout.alignedStride()
 
+    # What the host's generators may take an aligned operand to be aligned
+    # to: the run's own width, as ever, unless a device layout rule aligns
+    # the layouts to columns narrower than the host's vectors. Then an operand
+    # is aligned for them where it is aligned to the host's width as well,
+    # and m is widened by that width only within what both operands store.
+    rule = getattr(arch, 'layoutRule', None)
+    width = arch if rule is None else arch.cpuAlignment()
+    if rule is not None:
+      self.alignedA = self.alignedA and self._hostAligned(self.leftTerm.memoryLayout, width)
+      self.alignedC = self.alignedC and self._hostAligned(self.result.memoryLayout, width)
+
     #: The extents the operands really occupy, before any of them is widened
     #: to sit on a vector boundary. What a generator is asked about, since
     #: widening is a property of the arrangement and not of the operation.
     self._logicalMnk = (m, n, k)
 
     if self.alignedA and self.alignedC:
-      m = m.aligned(arch)
+      widened = m.aligned(width)
+      if rule is None or all(self._holds(layout, widened)
+                             for layout in (self.leftTerm.memoryLayout, self.result.memoryLayout)):
+        m = widened
+      else:
+        self.alignedA = self.alignedC = False
     else:
-      mStartAligned = arch.checkAlignment(m.start)
+      mStartAligned = width.checkAlignment(m.start)
       self.alignedA = self.alignedA & mStartAligned
       self.alignedC = self.alignedC & mStartAligned
 
@@ -79,6 +96,43 @@ class Description(object):
   @staticmethod
   def _valuesKnown(term):
     return term.is_compute_constant and term.values is not None
+
+  @staticmethod
+  def _storage(layout):
+    """The storage `layout` is a window into, and how far along the first axis
+    the window starts in it."""
+    shift = 0
+    while isinstance(layout, MemoryLayoutView):
+      if layout.index == 0:
+        shift += layout.start
+      layout = layout.base
+    return layout.storage(), shift
+
+  @classmethod
+  def _hostAligned(cls, layout, width):
+    """Whether an operand that its layout aligns is aligned to `width` too: a
+    dense storage whose elements start on a multiple of it, whose columns are
+    a multiple of it apart and which a window into it starts on one. A
+    compressed one is not taken to be."""
+    storage, shift = cls._storage(layout)
+    if not isinstance(storage, DenseMemoryLayout) or len(storage.shape()) == 0:
+      return False
+    start = storage.alignmentArch()
+    if start is None or start.startAlignment() % width.alignment != 0:
+      return False
+    if storage.stridei(0) != 1 or not width.checkAlignment(storage.bboxi(0).size()):
+      return False
+    if len(storage.shape()) > 1 and not width.checkAlignment(storage.stridei(1)):
+      return False
+    return width.checkAlignment(shift)
+
+  @classmethod
+  def _holds(cls, layout, rows):
+    """Whether an operand's storage holds the rows `rows` of the window the
+    operation reads: widening m past them would read and write another
+    column's entries."""
+    storage, shift = cls._storage(layout)
+    return rows.stop + shift <= storage.bboxi(0).stop
 
   def mnk(self):
     return self._mnk

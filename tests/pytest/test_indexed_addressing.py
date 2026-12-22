@@ -10,10 +10,11 @@ strided -- and two modes reach an element through the launch's index list:
 
 What these tests pin: the API (validation, the bare mode for the defaults,
 equality that never mistakes a parameterized mode for a bare one), what an
-exporter is told (`binding`, the formulas, interface version 8), the kernel
-struct's members (the index list, a stride or a slot set at run time, the
-pointer types), the generators that cannot read the modes refusing them, and
-that a kernel stating none of it is generated exactly as before.
+exporter is told (`binding`, the formulas, interface version 8, and version 7
+where a kernel says nothing newer), the kernel struct's members (the index
+list, a stride or a slot set at run time, the pointer types), the generators
+that cannot read the modes refusing them, and that a kernel stating none of it
+is generated exactly as before.
 """
 from __future__ import annotations
 
@@ -25,7 +26,6 @@ import shutil
 import subprocess
 import sys
 import types
-from io import StringIO
 
 import numpy as np
 import pytest
@@ -34,11 +34,9 @@ from yateto import Generator, Tensor, simpleParameterSpace
 from yateto.arch import useArchitectureIdentifiedBy
 from yateto.ast.cost import BoundingBoxCostEstimator
 from yateto.codegen.cache import RoutineCache
-from yateto.codegen.code import Cpp
-from yateto.codegen.common import (BatchedOperationsAux, KernelAttributes,
-                                   refuseUnreadableAddressing)
+from yateto.codegen.common import BatchedOperationsAux, refuseUnreadableAddressing
 from yateto.codegen.datacache import DataCache
-from yateto.codegen.factory import ExportFactory, ExportGenerator
+from yateto.codegen.factory import ExportGenerator
 from yateto.codegen.visitor import OptimizedKernelGenerator
 from yateto.gemm_configuration import GeneratorCollection, tinytc
 from yateto.generator import Kernel
@@ -305,16 +303,58 @@ class TestExport:
         [description], _ = exportAll(build, tmp_path)
         assert tensorsOf(description)['Q']['addressing'] == 'i*N+o&'
 
-    def test_an_exporter_speaking_version_seven_is_refused(self):
-        class Seven:
-            INTERFACE_VERSION = 7
 
-            def __init__(self, arch, attrs=None):
-                pass
+class TestOlderExporters:
+    @staticmethod
+    def export(build, tmp_path, version):
+        """What an exporter gets that speaks this version."""
+        sent = []
 
-        with pytest.raises(RuntimeError, match='interface version 7'):
-            ExportFactory.makeFactory(Seven)(Cpp(StringIO()), device(), 'gpu',
-                                             KernelAttributes())
+        class Older(Collector):
+            INTERFACE_VERSION = version
+
+            def add_kernel(self, description):
+                sent.append(description)
+
+        generator = Generator(device())
+        build(generator)
+        generator.generate(str(tmp_path), gemm_cfg=GeneratorCollection([]), routine_exporters={'gpu': Older})
+        return sent
+
+    @staticmethod
+    def plain(g):
+        A, B, C, D = (Tensor(n, (N, N)) for n in 'ABCD')
+        K = Tensor('K', (N, N), np.ones((N, N)))
+        g.add('k', D['ij'] <= 2.0 * A['ik'] * B['kl'] * C['lj'] + K['ij'], target='gpu')
+
+    def test_version_seven_gets_a_kernel_without_bindings(self, tmp_path):
+        [seven] = self.export(self.plain, tmp_path, 7)
+        [eight] = self.export(self.plain, tmp_path, 8)
+        assert seven['version'] == 7
+        assert eight['version'] == 8
+        # the one thing that version 8 says of these tensors is that it has nothing to say
+        assert all('binding' not in t for t in seven['tensors'])
+        assert all('binding' in t for t in eight['tensors'])
+        assert seven == {**eight, 'version': 7, 'tensors': [
+            {key: value for key, value in t.items() if key != 'binding'} for t in eight['tensors']]}
+
+    @pytest.mark.parametrize('name, addressing', [
+        ('Q', indexed()),
+        ('nb', indexedPointer(slots=4, slot=1)),
+        ('S', strided(stride=40)),
+    ])
+    def test_version_seven_is_refused_a_binding(self, name, addressing, tmp_path):
+        def build(g):
+            X = Tensor(name, (N, N), addressing=addressing)
+            A, C = (Tensor(n, (N, N)) for n in 'AC')
+            g.add('k', C['ij'] <= A['ik'] * X['kj'], target='gpu')
+
+        with pytest.raises(RuntimeError, match=f'speaks interface version 7, which has no word for where {name} is'):
+            self.export(build, tmp_path, 7)
+
+    def test_an_exporter_speaking_version_six_is_refused(self, tmp_path):
+        with pytest.raises(RuntimeError, match='interface version 6'):
+            self.export(self.plain, tmp_path, 6)
 
 
 # ---------------------------------------------------------------------------

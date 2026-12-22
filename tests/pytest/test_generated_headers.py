@@ -170,10 +170,11 @@ class TestDeviceMarkers:
             if ' create(' in line:
                 assert 'YATETO_HOSTDEVICE' in line, line
 
-    def test_host_side_dispatch_stays_on_the_host(self, tmp_path, arch):
+    @pytest.mark.parametrize('function', ['void execute', 'member_function_ptr findExecute'])
+    def test_host_side_dispatch_stays_on_the_host(self, tmp_path, arch, function):
         """execute() goes through a member function pointer into code an
-        external generator emitted for the host; marking it would be a
-        promise the kernel bodies cannot keep."""
+        external generator emitted for the host; marking it, or the lookup of
+        that pointer, would be a promise the kernel bodies cannot keep."""
         def build(g):
             a = Tensor('a', (5, 5))
             b = Tensor('b', (5, 5))
@@ -182,7 +183,7 @@ class TestDeviceMarkers:
                 g.add('fam({})'.format(i), c['ij'] <= a['ik'] * b['kj'])
 
         kernel_h = generate(tmp_path, build, arch)['kernel.h']
-        line = next(l for l in kernel_h.splitlines() if 'void execute(unsigned i0)' in l)
+        line = next(l for l in kernel_h.splitlines() if f'{function}(unsigned i0)' in l)
         assert 'YATETO_HOSTDEVICE' not in line
 
 
@@ -231,16 +232,21 @@ class TestDeviceMarkersOnData:
                     pytest.fail(f'{name} marks a datum: {declaration}')
 
     @pytest.mark.skipif(shutil.which('nvcc') is None, reason='needs nvcc')
-    def test_the_headers_compile_as_cuda(self, tmp_path, arch):
+    @pytest.mark.parametrize('use', [
+        # the sizes, on the device
+        '__global__ void touch(unsigned* out) {\n'
+        '  out[0] = yateto::tensor::dQ::size(1) + yateto::tensor::a::size();\n'
+        '}\n',
+        # a family of kernels, on the host
+        'void run(yateto::kernel::fam& krnl, unsigned i) { krnl.execute(i); }\n',
+    ])
+    def test_the_headers_compile_as_cuda(self, tmp_path, arch, use):
         gen = tmp_path / 'gen'
         gen.mkdir()
         generate(gen, self.build, arch)
         source = tmp_path / 'device.cu'
         source.write_text(
-            '#include "tensor.h"\n#include "init.h"\n#include "kernel.h"\n'
-            '__global__ void touch(unsigned* out) {\n'
-            '  out[0] = yateto::tensor::dQ::size(1) + yateto::tensor::a::size();\n'
-            '}\n')
+            '#include "tensor.h"\n#include "init.h"\n#include "kernel.h"\n' + use)
         include = pathlib.Path(__file__).resolve().parents[2] / 'include'
         subprocess.run(['nvcc', '-std=c++17', '-c', str(source), '-o', str(tmp_path / 'device.o'),
                         f'-I{include}', f'-I{gen}'], check=True, capture_output=True, text=True)

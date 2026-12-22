@@ -884,7 +884,11 @@ class OptimizedKernelGenerator(KernelGenerator):
           indexF = indexFun(familyStride)
           familySize = len(kernelOutlines)
           boundsCheck = 'assert({} < {});'.format(indexF, familySize)
-          with header.Function(self.FIND_EXECUTE_NAME, args, '{} {}'.format(MODIFIERS, self.MEMBER_FUNCTION_PTR_NAME)):
+          # On the host only: the pointers lead to members that are there only,
+          # and so is the table that holds them. (nvcc compiles a marked
+          # function for the device as soon as host code calls it.)
+          with header.Function(self.FIND_EXECUTE_NAME, args,
+                               '{} {} {}'.format(CONSTEXPR, STATIC, self.MEMBER_FUNCTION_PTR_NAME)):
             header(boundsCheck)
             header('return {}[{}];'.format(self.EXECUTE_ARRAY_NAME, indexF))
           with header.Function(self.EXECUTE_NAME, args, '{} void'.format(INLINE)):

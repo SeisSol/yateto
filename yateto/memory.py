@@ -676,7 +676,9 @@ class CSCMemoryLayout(MemoryLayout):
     comp = self.fromSpp(spp, alignStride=self.aligned, alignmentArch=self._alignmentArch)
 
     bboxOk = comp._bbox in self._bbox
-    sppOk = set(comp.entries(comp._bbox[0], comp._bbox[1])).issubset(set(self.entries(comp._bbox[0], comp._bbox[1])))
+    # from the first row on, as a layout may start before the pattern does
+    rows = Range(0, comp._bbox[0].stop)
+    sppOk = set(comp.entries(rows, comp._bbox[1])).issubset(set(self.entries(rows, comp._bbox[1])))
 
     # TODO: also check CSC compatibility?
     # rowIndexOk = np.array_equal(self._rowIndex[:len(comp._rowIndex)], comp._rowIndex)

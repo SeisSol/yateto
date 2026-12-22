@@ -321,6 +321,23 @@ class TestAddressesIn:
         assert view.addressesIn() == sorted([base.address((2, 1)), base.address((1, 2))])
 
 
+class TestSparseCompatibility:
+    def test_a_pattern_may_start_after_the_layout(self):
+        from yateto.memory import CSCMemoryLayout
+
+        pattern = np.zeros((4, 4), dtype=bool)
+        pattern[0, 0] = pattern[2, 1] = pattern[3, 2] = True
+        layout = CSCMemoryLayout.fromSpp(aspp_general(pattern))
+
+        held = pattern.copy()
+        held[0, 0] = False
+        assert layout.isCompatible(aspp_general(held))
+
+        other = held.copy()
+        other[2, 2] = True
+        assert not layout.isCompatible(aspp_general(other))
+
+
 class TestNotWrittenAddresses:
     def test_a_view_leaves_the_box_it_writes(self):
         from yateto.memory import MemoryLayoutView

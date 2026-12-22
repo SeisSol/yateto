@@ -956,8 +956,10 @@ class MemoryLayoutView(MemoryLayout):
 
   def relranges(self):
     starts, ends = self.base.relranges()
-    starts[self.index] = max(starts[self.index], self.start)
-    ends[self.index] = min(ends[self.index], self.end)
+    # start and end count from where the base starts, which may be a view itself
+    first = starts[self.index]
+    starts[self.index] = first + self.start
+    ends[self.index] = min(ends[self.index], first + self.end)
     return starts, ends
 
   def __contains__(self, bbox):

@@ -311,6 +311,15 @@ class TestAddressesIn:
         # column 1 of columns 1..3 is column 2 of the tensor
         assert inner.addressesIn() == [6, 7, 8]
 
+    def test_a_view_of_a_view_is_the_window_it_shows(self):
+        from yateto.memory import MemoryLayoutView
+
+        tensor = DenseMemoryLayout((3, 4))
+        inner = MemoryLayoutView(MemoryLayoutView(tensor, 1, 1, 4), 1, 1, 2)
+        assert inner.relranges() == ([0, 2], [3, 3])
+        assert inner == MemoryLayoutView(tensor, 1, 2, 3)
+        assert not inner == MemoryLayoutView(tensor, 1, 1, 2)
+
     def test_a_sparse_base_names_its_non_zeros(self):
         from yateto.memory import CSCMemoryLayout, MemoryLayoutView
 

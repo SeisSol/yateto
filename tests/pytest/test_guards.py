@@ -168,10 +168,17 @@ class TestLiveSet:
         live = LiveSet({a: Guard.always()})
         assert a in (live - {a: Guard.literal(b)}).variables()
 
-    def test_conditional_write_widens_to_unconditional(self, abc):
+    def test_conditional_write_kills_where_it_happens(self, abc):
         a, b, _ = abc
+        live = LiveSet({a: Guard.always()}) - {a: Guard.literal(b)}
+        assert live.guardOf(a) == Guard.literal(b, polarity=False)
+        assert a not in (LiveSet({a: Guard.literal(b)}) - {a: Guard.literal(b)}).variables()
+
+    def test_a_write_under_two_conditions_widens_to_unconditional(self, abc):
+        a, b, c = abc
+        # that one of the two does not hold is no conjunction
         live = LiveSet({a: Guard.literal(b)})
-        assert (live - {a: Guard.literal(b)}).guardOf(a).isAlways()
+        assert (live - {a: Guard.literal(b) & Guard.literal(c)}).guardOf(a).isAlways()
 
     def test_killing_an_absent_variable_is_a_no_op(self, abc):
         a, b, _ = abc

@@ -220,14 +220,22 @@ class TestResults:
         cfg = check(arch, [Statement('Y', [(None, [('Y', 'ij')]), (None, [('A', 'ik'), ('B', 'kj')])], columns)])
         assert [(str(pp.action.result), pp.action.add) for pp in cfg if pp.action is not None] == [('Y', True)]
 
+    def test_a_summand_keeps_its_indices(self, arch):
+        # C, which the kernel writes, is the first summand to be added, not the first in the sum
+        check(arch, [
+            Statement('C', [(2.0, [('B', 'ij')])]),
+            Statement('D', [(None, [('A', 'ji')]), (None, [('C', 'ij')])]),
+        ])
+
 
 FEATURES = {
     'dense': {},
     'temporaries': {'temporaries': True},
     'windows': {'windows': True, 'temporaries': True},
     'conditions': {'conditions': True, 'temporaries': True},
-    'sparse': {'sparse': True, 'temporaries': True},
-    'device': {'target': 'gpu', 'temporaries': True, 'conditions': True},
+    'transposed': {'transposed': True, 'temporaries': True},
+    'sparse': {'sparse': True, 'transposed': True, 'temporaries': True},
+    'device': {'target': 'gpu', 'temporaries': True, 'conditions': True, 'transposed': True},
 }
 
 
@@ -237,11 +245,11 @@ class TestRandomKernels:
     PROGRAMS = 40
 
     @staticmethod
-    def program(rng, temporaries, windows, conditions, written):
+    def program(rng, temporaries, windows, conditions, transposed, written):
         known = ['A', 'B', 'C', 'D']
 
         def factor(indices):
-            return rng.choice(known), indices
+            return rng.choice(known), indices[::-1] if transposed and rng.random() < 0.3 else indices
 
         def term():
             factors = [factor('ik'), factor('kj')] if rng.random() < 0.4 else [factor('ij')]
@@ -275,7 +283,7 @@ class TestRandomKernels:
     @pytest.mark.parametrize('features', FEATURES)
     def test_leaves_what_the_statements_say(self, arch, features):
         rng = random.Random(features)
-        wanted = {'temporaries': False, 'windows': False, 'conditions': False,
+        wanted = {'temporaries': False, 'windows': False, 'conditions': False, 'transposed': False,
                   'sparse': False, 'target': 'cpu', **FEATURES[features]}
         sparse, target = wanted.pop('sparse'), wanted.pop('target')
         for _ in range(self.PROGRAMS):

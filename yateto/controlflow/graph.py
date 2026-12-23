@@ -19,7 +19,21 @@ class Variable(object):
     return self.substituted(when, by).memoryLayout().isCompatible(self.eqspp())
   
   def substituted(self, when, by, memoryLayout=None):
-    return by if self == when else self
+    return by.withEqspp(self.eqspp()) if self == when else self
+
+  def withEqspp(self, eqspp):
+    """This variable as the place of a value with the pattern `eqspp`.
+
+    The pattern belongs to an occurrence and not to a name: a temporary that
+    takes over the storage of the first summand holds the whole sum from then
+    on. Substitution therefore moves an occurrence to another variable and
+    leaves it its pattern -- the one of the other variable would cut off what
+    the value it used to hold does not reach.
+    """
+    if eqspp is self._eqspp:
+      return self
+    return Variable(self.name, self.writable, self._memoryLayout, eqspp,
+                    self.tensor, self.is_temporary)
 
   def resultCompatible(self, result):
     return result.memoryLayout().isCompatible(self.eqspp())
@@ -79,7 +93,14 @@ class VariableView(object):
     return self.substituted(when, by).memoryLayout().isCompatible(self.eqspp())
   
   def substituted(self, when, by, memoryLayout=None):
-    return by if self == when else self
+    return by.withEqspp(self.eqspp()) if self == when else self
+
+  def withEqspp(self, eqspp):
+    """This window as the place of a value with the pattern `eqspp`; see
+    `Variable.withEqspp`."""
+    if eqspp is self._eqspp:
+      return self
+    return VariableView(self.variable, self._memoryLayout, eqspp)
 
   def viewed(self):
     return self.variable

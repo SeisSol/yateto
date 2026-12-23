@@ -28,19 +28,36 @@ class LivenessAnalysis(object):
       cfg[i].live = (cfg[i+1].live - {cfg[i].action.result}) | cfg[i].action.variables()
     return cfg
 
+def _isReadFrom(cfg, start, var):
+  """Whether somebody reads what `var` holds at `start`.
+
+  Liveness knows the statements of the kernel, and variables as a whole. Here,
+  the caller reads, behind the end, what no statement replaced of an output;
+  and a store into one window of a variable leaves its other windows as they
+  are.
+  """
+  for pp in cfg[start:-1]:
+    action = pp.action
+    if var.viewed() in action.variables():
+      return True
+    # `==` asks its left side: a variable equals any window of it, a window
+    # equals itself alone
+    if action.result == var and not action.isCompound():
+      return False
+  return var.isGlobal()
+
 class SubstituteForward(object):
   def visit(self, cfg):
     n = len(cfg)-1
     for i in range(n):
       ua = cfg[i].action
-      v = cfg[i+1]
-      
+
       if not ua.isCompound() \
           and ua.isRHSVariable() \
           and ua.term.writable \
           and ua.result.isLocal() \
-          and ua.term not in v.live \
-          and (ua.hasTrivialScalar() or ua.term.isLocal()):
+          and (ua.hasTrivialScalar() or ua.term.isLocal()) \
+          and not _isReadFrom(cfg, i+1, ua.term):
 
         when = ua.result
         by = ua.term

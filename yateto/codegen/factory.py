@@ -745,13 +745,22 @@ class UnitTestFactory(KernelFactory):
     _, hi = datatype.limits()
     return maxValue if hi is None else min(maxValue, int(hi))
 
+  #: The step from one entry to the next in the filling pattern, which goes
+  #: through all values before it repeats one: it is coprime to the number of
+  #: them. A step of one would fill a tensor with a ramp, a sum of a few smooth
+  #: vectors along every axis, which an operator may well map to exactly zero --
+  #: four derivatives of a polynomial whose Bernstein coefficients are a ramp
+  #: do. What the kernel and the reference then leave is their rounding, and the
+  #: relative error of the one against the other is of order one.
+  VALUE_STEP = 197
+
   def _value(self, datatype, offset, span, scale):
     """The value the entry at `offset` is filled with, as a Python value."""
     if datatype.isBool():
       # alternate, so that both branches of a guard get exercised; a pattern
       # that is never zero would be all-true
       return ((offset + self._rand) % 2) == 0
-    value = float((offset + self._rand) % span) + 1.0
+    value = float((offset + self._rand) % span * self.VALUE_STEP % span) + 1.0
     if datatype.isFloat():
       # Keep the magnitude at or below one. A chain of contractions multiplies
       # the operand magnitude once per factor, while the reference is compared
@@ -765,7 +774,8 @@ class UnitTestFactory(KernelFactory):
     ctype = datatype.ctype()
     if datatype.isBool():
       return f'(({offsetVar} + {self._rand}) % 2) == 0'
-    value = f'static_cast<{ctype}>(({offsetVar} + {self._rand}) % {span} + 1)'
+    value = (f'static_cast<{ctype}>(({offsetVar} + {self._rand}) % {span} '
+             f'* {self.VALUE_STEP} % {span} + 1)')
     if datatype.isFloat():
       return f'{value} * static_cast<{ctype}>({scale})'
     return value

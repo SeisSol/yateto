@@ -1349,3 +1349,29 @@ class TestAssignmentsClearWhatTheyLeave:
         Q = self.partial('Q', rows=slice(0, 2), cols=slice(0, 2))
         with pytest.raises(NotImplementedError, match='sparse storage'):
             export([out['ij'] <= P['ik'] * Q['kj']])
+
+
+class TestAssignmentsToWindows:
+    """What an assignment to a window defines is the box of its result.
+
+    An assignment defines the whole of what it assigns to, with zeros where the
+    value has no entries. For a tensor, an exporter knows how far that is. A
+    window it knows by the box of the result alone, so the box has to name the
+    window, also where the passes over the control flow have put the value
+    there in place of a temporary that reached less.
+    """
+
+    @pytest.mark.parametrize('value', [
+        lambda P: Scalar('s') * P['ij'],
+        lambda P: -P['ij'],
+        lambda P: P['ij'] + P['ij'],
+    ], ids=['scaled', 'negated', 'sum'])
+    def test_the_box_names_the_window(self, tensors, value):
+        t = tensors
+        P = Tensor('P', (N, 1), spp={(1, 0): True})
+        collector = export([t['out']['ij'].subslice('j', 2, 3) <= value(P)])
+        first = collector.operations[0]
+        assert first['linear']['add'] is False
+        assert first['result']['name'] == 'out' and first['result']['sliced']
+        assert first['result']['bbox'] == [[0, 0], [N, 1]]
+        assert first['args'][0]['bbox'] == [[1, 0], [2, 1]]

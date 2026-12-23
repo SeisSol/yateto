@@ -350,6 +350,8 @@ class TestImageAlignment:
 
     def test_the_strictest_entry_raises_the_image(self):
         """Declaring less than a member asks for would say 128 and mean 256."""
+        # the tensor aligns its stride for the architecture in use
+        useArchitectureIdentifiedBy('da64fx')
         tensor = Tensor('m', (8, 8), np.eye(8), alignStride=True)
         generator, cache = self._generator('da64fx', [tensor])
 

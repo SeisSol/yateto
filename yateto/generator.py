@@ -11,6 +11,7 @@ from .ast.transformer import *
 from .codegen.cache import *
 from .codegen.datacache import DataCache
 from .codegen.common import KernelAttributes
+from .codegen.conditional import ConditionalCount
 from .codegen.factory import ExportFactory
 from .codegen.code import Cpp
 from .codegen.test_framework import *
@@ -66,6 +67,8 @@ class Kernel(object):
 
     self.cfg = None
     self.nonZeroFlops = -1
+    #: The same count by the conditions its statements are under.
+    self.guardedFlops = None
 
   @classmethod
   def isValidName(cls, name):
@@ -104,13 +107,14 @@ class Kernel(object):
       for ast in self.ast:
         UseDeviceLayouts().visit(ast)
     estimator = costEstimatorFor(cost_estimator, self.target)
-    self.nonZeroFlops = 0
+    nonZeroFlops = []
     for a in self.ast:
       ast = copy.deepcopy(a)
       ast = EquivalentSparsityPattern(groupSpp=False).visit(ast)
       ast = StrengthReduction(estimator).visit(ast)
       ast = SetSparsityPattern().visit(ast)
-      self.nonZeroFlops += ComputeOptimalFlopCount().visit(ast)
+      nonZeroFlops.append(ComputeOptimalFlopCount().visit(ast))
+    self.nonZeroFlops = sum(nonZeroFlops)
 
     tmpASTs = list()
     prefetch = copy.copy(self._prefetch)
@@ -132,8 +136,10 @@ class Kernel(object):
     self.ast = tmpASTs
 
     ast2cf = AST2ControlFlow()
-    for ast in self.ast:
+    self.guardedFlops = ConditionalCount()
+    for ast, flops in zip(self.ast, nonZeroFlops):
       ast2cf.visit(ast)
+      self.guardedFlops.add([ast2cf.lastGuard()], flops)
     self.cfg = ast2cf.cfg()
     self.cfg = MergeScalarMultiplications().visit(self.cfg)
     self.cfg = LivenessAnalysis().visit(self.cfg)
@@ -622,7 +628,8 @@ class Generator(object):
                                                                            kernel.cfg,
                                                                            gemm_cfg,
                                                                            kernel.target,
-                                                                           kernel.attrs)
+                                                                           kernel.attrs,
+                                                                           kernel.guardedFlops)
                   recordInMemory(kernel.name, kernelOutline.inMemory)
                   if kernel.attrs.runtimeOperands:
                     interfaces.append(OptimizedKernelGenerator.interface(
@@ -639,7 +646,8 @@ class Generator(object):
                                                                                      kernel.cfg,
                                                                                      gemm_cfg,
                                                                                      kernel.target,
-                                                                                     kernel.attrs)
+                                                                                     kernel.attrs,
+                                                                                     kernel.guardedFlops)
                     recordInMemory(family.name, kernelOutlines[group].inMemory)
 
                   if any(kernel.attrs.runtimeOperands for kernel in family.kernels()):

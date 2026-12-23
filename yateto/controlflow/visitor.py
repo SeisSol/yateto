@@ -28,6 +28,10 @@ class AST2ControlFlow(Visitor):
   def cfg(self):
     return self._cfg + [ProgramPoint(None)]
 
+  def lastGuard(self):
+    """The guard that the statement visited last runs under."""
+    return self._cfg[-1].action.getGuard()
+
   def _ml(self, node):
     return DenseMemoryLayout(node.shape()) if self._simpleMemoryLayout else node.memoryLayout()
 

@@ -1238,6 +1238,48 @@ class TestAssignmentsClearWhatTheyLeave:
             cleared |= {(i + shift[0], j + shift[1]) for i, j in self.entries(op['result']['bbox'])}
         assert cleared == {(i, j) for i in range(1, N) for j in range(1, 3)}
 
+    def test_a_window_of_a_temporary_is_cleared_where_it_was_written(self, tensors):
+        """The first assignment fills the temporary, the second puts a value
+        into two rows of two of its columns: whoever reads the temporary as a
+        whole finds zeros in the other rows of these."""
+        t = Tensor('t', (N, N), temporary=True)
+        P = self.partial('P', rows=slice(0, 2), shape=(N, 2))
+        collector = export([[
+            t['ij'] <= tensors['A']['ik'] * tensors['B']['kj'],
+            t['ij'].subslice('j', 1, 3) <= P['ik'] * Tensor('g', (2, 2))['kj'],
+            tensors['out']['ij'] <= t['ik'] * tensors['A']['kj'],
+        ]])
+        zeros = self.zeros(collector)
+        assert [op['result']['name'] for op in zeros] == ['t']
+        assert zeros[0]['result']['bbox'] == [[2, 0], [N, 2]]
+        assert zeros[0]['result']['offset'] == [0, 1]
+
+    @pytest.mark.parametrize('before', [None, (0, 1), (3, 4)])
+    def test_a_window_of_a_temporary_nobody_wrote_to_is_not(self, tensors, before):
+        """A temporary holds zeros where nothing has written yet, so a window
+        beside the ones written before has nothing to clear."""
+        t = Tensor('t', (N, N), temporary=True)
+        P = self.partial('P', rows=slice(0, 2), shape=(N, 2))
+        statements = [
+            t['ij'].subslice('j', 1, 3) <= P['ik'] * Tensor('g', (2, 2))['kj'],
+            tensors['out']['ij'] <= t['ik'] * tensors['A']['kj'],
+        ]
+        if before is not None:
+            h = Tensor('h', (N, 1))
+            statements.insert(0, t['ij'].subslice('j', *before) <= tensors['A']['ik'] * h['kj'])
+        assert self.zeros(export([statements])) == []
+
+    def test_a_temporary_as_a_whole_starts_over(self, tensors):
+        t = Tensor('t', (N, N), temporary=True)
+        P = self.partial('P', rows=slice(0, 2))
+        collector = export([[
+            t['ij'] <= tensors['A']['ik'] * tensors['B']['kj'],
+            tensors['out']['ij'] <= t['ik'] * tensors['A']['kj'],
+            t['ij'] <= P['ik'] * tensors['B']['kj'],
+            tensors['out']['ij'] <= tensors['out']['ij'] + t['ik'] * tensors['A']['kj'],
+        ]])
+        assert self.zeros(collector) == []
+
     def test_the_rest_of_a_box_is_a_set_of_boxes_without_overlap(self):
         from yateto.codegen.factory import ExportFactory
         outer = [(0, 5), (0, 4)]

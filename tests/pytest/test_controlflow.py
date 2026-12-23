@@ -27,9 +27,10 @@ These tests check:
 """
 from __future__ import annotations
 
+import numpy as np
 import pytest
 
-from yateto import Tensor
+from yateto import Scalar, Tensor
 from yateto.arch import useArchitectureIdentifiedBy
 from yateto.ast.cost import BoundingBoxCostEstimator
 from yateto.ast.transformer import (
@@ -126,6 +127,25 @@ class TestVariable:
         # Same name -> same hash, insertable into a set without dups.
         s = {a, b}
         assert len(s) == 1
+
+    def test_substitution_moves_an_occurrence_and_leaves_it_its_pattern(self, arch):
+        from yateto import aspp
+        from yateto.memory import DenseMemoryLayout
+        ml = DenseMemoryLayout((3, 3))
+        row = aspp.general(np.array([[True] * 3, [False] * 3, [False] * 3]))
+        everything = aspp.dense((3, 3))
+        summand = Variable("_tmp0", True, ml, row, is_temporary=True)
+        total = Variable("_tmp1", True, ml, everything, is_temporary=True)
+
+        moved = total.substituted(total, summand)
+
+        assert moved == summand
+        assert moved.eqspp() is everything
+        assert summand.eqspp() is row
+        # a window is moved the same way
+        window = VariableView(summand, ml, row)
+        assert total.substituted(total, window).eqspp() is everything
+        assert VariableView(total, ml, everything).substituted(total, summand).eqspp() is everything
 
     def test_set_writable_only_matches_by_name(self, arch):
         from yateto.memory import DenseMemoryLayout
@@ -253,6 +273,33 @@ class TestCopyPropagation:
         after = sum(1 for pp in cfg if pp.action is not None)
         # The pipeline must not grow the CFG.  It usually shrinks it.
         assert after <= before
+
+    def test_a_sum_keeps_its_pattern_in_the_storage_of_a_summand(self, arch):
+        """``_tmp2 = _tmp0; _tmp2 += _tmp1; _tmp3 = s * _tmp2``: the sum takes over the storage of its
+        first summand, which an aligned stride makes large enough.  That summand reaches one row; what
+        is scaled is the sum, which reaches all of them."""
+        a = Tensor("a", (4, 1), spp={(0, 0): True}, alignStride=True)
+        b = Tensor("b", (4, 1), alignStride=True)
+        x = Tensor("x", (1, 3), alignStride=True)
+        d = Tensor("d", (4, 3), alignStride=True)
+        c = Tensor("c", (4, 3), alignStride=True)
+        product = a["ik"] * x["kj"] + b["ik"] * x["kj"]
+        _, cfg = _lower_to_cfg(c["ij"] <= d["ij"] + Scalar("s") * product, arch)
+        cfg = MergeScalarMultiplications().visit(cfg)
+        cfg = LivenessAnalysis().visit(cfg)
+        cfg = SubstituteForward().visit(cfg)
+        cfg = SubstituteBackward().visit(cfg)
+        cfg = RemoveEmptyStatements().visit(cfg)
+        cfg = MergeActions().visit(cfg)
+
+        copies = [pp.action for pp in cfg if pp.action is not None and pp.action.isRHSVariable()]
+        scaled = [action for action in copies if not action.hasTrivialScalar()]
+        assert len(scaled) == 1
+        assert scaled[0].term.eqspp().as_ndarray().all()
+        assert scaled[0].result.eqspp().as_ndarray().all()
+        added = [action for action in copies if action.term == scaled[0].result and action.add]
+        assert len(added) == 1
+        assert added[0].term.eqspp().as_ndarray().all()
 
 
 # ---------------------------------------------------------------------------

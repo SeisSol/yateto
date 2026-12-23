@@ -128,24 +128,33 @@ class TestVariable:
         s = {a, b}
         assert len(s) == 1
 
-    def test_substitution_moves_an_occurrence_and_leaves_it_its_pattern(self, arch):
+    def test_a_moved_occurrence_covers_its_pattern_and_the_one_of_its_place(self, arch):
         from yateto import aspp
         from yateto.memory import DenseMemoryLayout
         ml = DenseMemoryLayout((3, 3))
-        row = aspp.general(np.array([[True] * 3, [False] * 3, [False] * 3]))
-        everything = aspp.dense((3, 3))
-        summand = Variable("_tmp0", True, ml, row, is_temporary=True)
-        total = Variable("_tmp1", True, ml, everything, is_temporary=True)
 
-        moved = total.substituted(total, summand)
+        def rows(*reached):
+            return aspp.general(np.array([[row in reached] * 3 for row in range(3)]))
 
-        assert moved == summand
-        assert moved.eqspp() is everything
-        assert summand.eqspp() is row
-        # a window is moved the same way
-        window = VariableView(summand, ml, row)
-        assert total.substituted(total, window).eqspp() is everything
-        assert VariableView(total, ml, everything).substituted(total, summand).eqspp() is everything
+        first = Variable("_tmp0", True, ml, rows(0), is_temporary=True)
+        last = Variable("_tmp1", True, ml, rows(2), is_temporary=True)
+        total = Variable("_tmp2", True, ml, aspp.dense((3, 3)), is_temporary=True)
+
+        # a sum in the storage of its first summand reaches further than that summand
+        moved = total.substituted(total, first)
+        assert moved == first
+        assert moved.eqspp().as_ndarray().all()
+        assert first.eqspp().as_ndarray().sum() == 3
+        # a summand in the place of the sum: that place is read as a whole
+        assert first.substituted(first, total) is total
+        assert first.substituted(first, last).eqspp().as_ndarray()[:, 0].tolist() == [True, False, True]
+        # a window moves the same way
+        window = VariableView(first, ml, rows(0))
+        moved = total.substituted(total, window)
+        assert isinstance(moved, VariableView)
+        assert moved.eqspp().as_ndarray().all()
+        assert VariableView(total, ml, total.eqspp()).substituted(total, first).eqspp().as_ndarray().all()
+        assert first.substituted(first, window) is window
 
     def test_set_writable_only_matches_by_name(self, arch):
         from yateto.memory import DenseMemoryLayout

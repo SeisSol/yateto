@@ -1046,6 +1046,8 @@ class ExportFactory(KernelFactory):
     self.tensors = {}
     self.operations = []
     self.scalarcounter = 0
+    # per temporary, the boxes of its storage the operations so far have written
+    self.writtenBoxes = {}
 
   def flopReport(self):
     """What the exporter says it issued, where it says anything.
@@ -1440,13 +1442,12 @@ class ExportFactory(KernelFactory):
     occurrence and where there is storage. The rows an aligned layout adds to
     that box are left as they are, as is what it stores past the shape.
 
-    A temporary is read where the product is nonzero and nowhere else, an
-    operation whose pattern is empty runs over the storage (there is no box),
-    and an accumulation writes nothing of its own outside its box, so none of
-    them leave anything here; the caller asks for assignments to arguments.
+    An operation whose pattern is empty runs over the storage (there is no
+    box), and an accumulation writes nothing of its own outside its box, so
+    neither leaves anything here; the caller asks for assignments.
     """
     eqspp = desc.eqspp
-    if desc.is_temporary or eqspp is None or eqspp.ndim == 0 or eqspp.count_nonzero() == 0:
+    if eqspp is None or eqspp.ndim == 0 or eqspp.count_nonzero() == 0:
       return []
     written = [(rng.start, rng.stop) for rng in BoundingBox.fromSpp(eqspp)]
 
@@ -1504,18 +1505,59 @@ class ExportFactory(KernelFactory):
       # the pattern the tensor declares, which a view takes in its window
       tensor = getattr(var.viewed(), 'tensor', None)
       self._clearUnwritten(desc, ref, condition, tensor.spp() if tensor is not None else None)
+    if desc.is_temporary:
+      self._recordWritten(ref)
     return ref
+
+  @staticmethod
+  def _inStorage(ref, box):
+    """`box`, of the occurrence `ref`, in the coordinates of its storage."""
+    return [(start + shift, stop + shift) for (start, stop), shift in zip(box, ref['offset'])]
+
+  def _recordWritten(self, ref):
+    """Remember the box that an operation writes of the temporary `ref`; one
+    without a box runs over the storage."""
+    if ref['bbox'] is None:
+      box = [(0, extent) for extent in self.tensors[ref['name']]['storage']['shape']]
+    else:
+      box = self._inStorage(ref, zip(*ref['bbox']))
+    self.writtenBoxes.setdefault(ref['name'], []).append(box)
+
+  def _owedZeros(self, desc, ref, declared):
+    """The boxes of `_unwrittenBoxes` that an assignment has to clear.
+
+    Of an argument, all of them: it holds what the caller left in it. A
+    temporary holds what this kernel has put there and zeros elsewhere. An
+    assignment to the temporary as a whole starts it over, and its value is
+    read where it is nonzero and nowhere else. One to a window of it takes the
+    place of what the window held, while the rest of the temporary stays, and
+    with it whatever reads the temporary as a whole: it clears the boxes that
+    an operation before it has written to.
+    """
+    if not desc.is_temporary:
+      return self._unwrittenBoxes(desc, declared)
+    before = self.writtenBoxes.get(desc.name, []) if ref['sliced'] else []
+    if not before:
+      return []
+
+    def met(box):
+      stored = self._inStorage(ref, box)
+      return any(all(start < last and first < stop
+                     for (start, stop), (first, last) in zip(stored, other))
+                 for other in before)
+
+    return [box for box in self._unwrittenBoxes(desc, declared) if met(box)]
 
   def _clearUnwritten(self, desc, ref, condition, declared):
     """The zeros an assignment to `desc` owes outside the box it writes.
 
-    One operation per box of `_unwrittenBoxes`, under the guard of the
+    One operation per box of `_owedZeros`, under the guard of the
     assignment and before it: an assignment of zero, which a multilinear
     states as one operand over no axis, broadcast over the box. `ref` is the
     occurrence of the result, which the zeros take with its shift, so that
     they land in the same slice.
     """
-    for box in self._unwrittenBoxes(desc, declared):
+    for box in self._owedZeros(desc, ref, declared):
       self._emit({
         'type': 'multilinear',
         'result': dict(ref, bbox=[self._ints(start for start, _ in box),

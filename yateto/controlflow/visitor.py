@@ -67,15 +67,17 @@ class AST2ControlFlow(Visitor):
     return VariableView(var, ml, node.eqspp())
 
   def visit_Add(self, node):
-    variables = [self.visit(child) for child in node]
-    assert len(variables) > 1
+    summands = [(child, self.visit(child)) for child in node]
+    assert len(summands) > 1
 
-    variables.sort(key=lambda var: int(not var.writable) + int(not var.isGlobal()))
+    # An output among the summands goes first, so that the sum can be formed in
+    # it. It takes its node along, which knows the order of its indices.
+    summands.sort(key=lambda summand: int(not summand[1].writable) + int(not summand[1].isGlobal()))
 
     tmp = self._nextTemporary(node)
     add = False
-    for i,var in enumerate(variables):
-      rhs = self._addPermuteIfRequired(node.indices, node[i], var)
+    for child, var in summands:
+      rhs = self._addPermuteIfRequired(node.indices, child, var)
       action = ProgramAction(tmp, rhs, add)
       self._addAction(action)
       add = True

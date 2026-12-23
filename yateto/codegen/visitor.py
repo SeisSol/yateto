@@ -13,6 +13,7 @@ from ..controlflow.graph import Guard
 from ..controlflow.graph import Variable
 from .arrangement import Arrangement, layoutTag
 from .code import Block, Cpp
+from .conditional import ConditionalCount, conditionNames
 from .factory import *
 from .flops import FlopCount
 from .common import BatchedOperationsAux, KernelAttributes
@@ -115,7 +116,9 @@ class KernelGenerator(object):
       datatype = scalar.getDatatype(self._arch)
       cpp(f'{datatype.ctype()} const {scalar.name()} = {scalar.expression.ccode(self._arch)};')
 
-  def generate(self, cpp, cfg, factory,  routineCache, gemm_cfg):
+  def generate(self, cpp, cfg, factory,  routineCache, gemm_cfg, guardedFlops=None):
+    """`guardedFlops`: a ConditionalCount that receives the FLOPs which the
+    factory reports for the single operations."""
     hwFlops = FlopCount()
     # temporary memory required (per element in case of gpu)
     # NOTE: it is required to know in case if the memory is allocated on the heap
@@ -144,9 +147,12 @@ class KernelGenerator(object):
         scalar = self.deduce_scalar(action)
         if action.isRHSExpression():
           prefetchName = '{}.{}'.format(self.PREFETCHVAR_NAME, action.term.node.prefetch.name()) if action.term.node.prefetch is not None else None
-          hwFlops += factory.create(action.term.node, action.result, action.term.variableList(), action.condition, action.add, scalar, prefetchName, routineCache, gemm_cfg)
+          flops = factory.create(action.term.node, action.result, action.term.variableList(), action.condition, action.add, scalar, prefetchName, routineCache, gemm_cfg)
         else:
-          hwFlops += factory.assign(action.result, action.term, action.condition, action.add, scalar, routineCache, gemm_cfg)
+          flops = factory.assign(action.result, action.term, action.condition, action.add, scalar, routineCache, gemm_cfg)
+        hwFlops += flops
+        if guardedFlops is not None:
+          guardedFlops.add([action.getGuard()], flops)
     return hwFlops, required_tmp_mem
 
 class OptimizedKernelGenerator(KernelGenerator):
@@ -157,6 +163,7 @@ class OptimizedKernelGenerator(KernelGenerator):
   NONZEROFLOPS_NAME = 'NonZeroFlops'
   HARDWAREFLOPS_NAME = 'HardwareFlops'
   OUTBOUND_BYTES_NAME = 'OutboundBytes'
+  CONDITIONS_NAME = 'Conditions'
   INBOUND_CONST_BYTES_NAME = 'InboundConstBytes'
   INBOUND_BYTES_NAME = 'InboundBytes'
   MEMBER_FUNCTION_PTR_NAME = 'member_function_ptr'
@@ -222,7 +229,8 @@ class OptimizedKernelGenerator(KernelGenerator):
                  inMemory=None,
                  reads=None,
                  offered=None,
-                 addressing=None):
+                 addressing=None,
+                 conditional=None):
 
       self.nonZeroFlops = nonZeroFlops
       self.hwFlops = hwFlops
@@ -259,6 +267,9 @@ class OptimizedKernelGenerator(KernelGenerator):
       #: deduced). What the struct's members are -- a pointer or a table of
       #: them, an index list, a stride or a slot to set -- follows from it.
       self.addressing = addressing if addressing is not None else {}
+      #: By the name of the constant that holds the whole of it, what a kernel
+      #: does by the conditions of its statements (`ConditionalCount`).
+      self.conditional = conditional if conditional is not None else {}
 
     @classmethod
     def _addTensor(cls, tensor, tensors):
@@ -272,7 +283,7 @@ class OptimizedKernelGenerator(KernelGenerator):
       else:
         tensors[base_name] = {group}
 
-  def generateKernelOutline(self, nonZeroFlops, cfg, gemm_cfg, target, attrs=None):
+  def generateKernelOutline(self, nonZeroFlops, cfg, gemm_cfg, target, attrs=None, guardedFlops=None):
     # NOTE: sorted, because these become the kernel's scalar members and a set
     #       enumerates in an order PYTHONHASHSEED varies between runs.
     scalarsP = sorted(ScalarsSet().visit(cfg), key=str)
@@ -295,11 +306,12 @@ class OptimizedKernelGenerator(KernelGenerator):
     # so reads from memory after all, is only known once it has been asked.
     functionIO = StringIO()
     function = ''
+    issuedFlops = ConditionalCount()
     with Cpp(functionIO) as fcpp:
       attrs = attrs if attrs is not None else KernelAttributes()
       factory = self._routine_factories[target](fcpp, self._arch, target, attrs,
                                                 self._dataCache)
-      hwFlops, tmp_memory = super().generate(fcpp, cfg, factory, self._routineCache, gemm_cfg)
+      hwFlops, tmp_memory = super().generate(fcpp, cfg, factory, self._routineCache, gemm_cfg, issuedFlops)
       factory.post_generate(self._routineCache)
       factory.freeTmp()
       factory.reset_stream()
@@ -377,7 +389,11 @@ class OptimizedKernelGenerator(KernelGenerator):
     # Counted by whoever issued it: a generator working in a precision other
     # than the operation's is the only one that can say what it issued, and
     # in what.
-    hwFlops = hwFlops + FlopCount(factory.flopReport())
+    reported = FlopCount(factory.flopReport())
+    hwFlops = hwFlops + reported
+
+    conditional = self._byCondition(cfg, guardedFlops, issuedFlops, reported,
+                                    inConstTensors, inTensors, outTensors)
 
     # Asked once the kernel is built, because only then does the generator
     # know how it wants to read what it reads, and once the operands are
@@ -436,7 +452,74 @@ class OptimizedKernelGenerator(KernelGenerator):
                               inMemory,
                               {baseName: frozenset(byGroup) for baseName, byGroup in members.items()},
                               {baseName: frozenset(groups) for baseName, groups in offeredMembers.items()},
-                              addressing)
+                              addressing,
+                              conditional)
+
+  def _byCondition(self, cfg, nonZeroFlops, issuedFlops, reported, inConstTensors, inTensors, outTensors):
+    """The counts of a kernel by the conditions of its statements, or none
+    where no statement has one that the caller could know."""
+    if nonZeroFlops is None:
+      return {}
+    hwFlops = issuedFlops
+    if reported:
+      # A generator that takes the kernel as a whole reports its FLOPs as a
+      # whole. They are those of the same statements, and more of them where
+      # it computes on zeros.
+      hwFlops.addLike(int(reported), nonZeroFlops)
+    # an operand is moved where one of the statements that use it runs, and a
+    # condition is read wherever a statement asks for it
+    users = collections.defaultdict(list)
+    for pp in cfg:
+      if pp.action is not None:
+        for var in pp.action.result.variables() | pp.action.variables():
+          users[var].append(pp.action.getGuard())
+        for var in pp.action.guardVariables():
+          users[var].append(Guard.always())
+    guards = {var.tensor.nameWithNamespace(): guards for var, guards in users.items() if var.isGlobal()}
+    def moved(tensors):
+      count = ConditionalCount()
+      for name, size in tensors.items():
+        count.add(guards[name], size)
+      return count
+    counts = {self.NONZEROFLOPS_NAME: nonZeroFlops,
+              self.HARDWAREFLOPS_NAME: hwFlops,
+              self.INBOUND_CONST_BYTES_NAME: moved(inConstTensors),
+              self.INBOUND_BYTES_NAME: moved(inTensors),
+              self.OUTBOUND_BYTES_NAME: moved(outTensors)}
+    return counts if conditionNames(counts.values()) else {}
+
+  def _generateByCondition(self, header, kernelOutlines, familyStride):
+    """Overloads of the functions that state the counts, which take the
+    conditions of the statements: `nonZeroFlops({.flag = true})`."""
+    names = {index: conditionNames(outline.conditional.values())
+             for index, outline in enumerate(kernelOutlines) if outline and outline.conditional}
+    if not names:
+      return
+    header.emptyline()
+    header('//! The conditions that statements of this kernel run under. Given them, the functions below count what')
+    header('//! the kernel does where they are so; the functions above count all of its statements.')
+    with header.Struct(self.CONDITIONS_NAME):
+      for name in collections.OrderedDict.fromkeys(name for known in names.values() for name in known.values()):
+        header('bool {}{{}};'.format(name))
+    stride = familyStride if familyStride is not None else ()
+    args = ['[[maybe_unused]] {} given'.format(self.CONDITIONS_NAME)]
+    if stride:
+      args.append(typedNdArgs(len(stride), self._arch.uintTypename))
+    for constant in [self.NONZEROFLOPS_NAME, self.HARDWAREFLOPS_NAME, self.INBOUND_CONST_BYTES_NAME,
+                     self.INBOUND_BYTES_NAME, self.OUTBOUND_BYTES_NAME]:
+      function = constant[:1].lower() + constant[1:]
+      with header.Function(function, ', '.join(args), '{} {}'.format(MODIFIERS, self._arch.ulongTypename)):
+        for index, known in names.items():
+          count = kernelOutlines[index].conditional[constant].ccode(
+            {condition: 'given.' + name for condition, name in known.items()})
+          if not stride:
+            header('return {};'.format(count))
+          else:
+            with header.If('{} == {}'.format(indexFun(stride), index)):
+              header('return {};'.format(count))
+        if stride:
+          # a member of the family without conditions
+          header('return {}({});'.format(function, ', '.join(ndargs(len(stride)))))
 
   def arrangements(self):
     """Per tensor, the arrangements the kernels actually read it in."""
@@ -1032,6 +1115,8 @@ class OptimizedKernelGenerator(KernelGenerator):
                 header('{} {} {}[] = {};'.format(
                   CONSTEXPR, self._arch.ulongTypename, function, constantValues[function]))
             header(f'return {function}{indexer};')
+
+        self._generateByCondition(header, kernelOutlines, familyStride)
 
     for index, kernelOutline in enumerate(kernelOutlines):
       if kernelOutline is None:

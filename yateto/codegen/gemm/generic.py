@@ -87,10 +87,13 @@ class Generic(object):
     nzcount = 0
     for idxA, entry in sppA:
       eA = entry[::-1] if d.transA else entry
+      if eA[0] >= m.size() or eA[1] >= k.size():
+        # stored, but not in the range of the product
+        continue
       for idxB, entry in sppB:
         eB = entry[::-1] if d.transB else entry
 
-        if eA[1] == eB[0]:
+        if eA[1] == eB[0] and eB[1] < n.size():
           # (i.e.: if k(A) == k(B))
 
           nzcount += 1

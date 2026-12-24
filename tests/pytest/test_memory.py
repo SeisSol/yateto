@@ -128,6 +128,20 @@ class TestAlignment:
         assert ml.bbox()[0].size() == 8  # 5 -> aligned up to 8
         assert ml.alignedStride() is True
 
+    def test_rows_that_start_between_two_vectors(self, arch):
+        # Rows 1 to 12 are three vectors long and lie one after the other,
+        # but row 4 is the fourth one stored: a loop that starts at a
+        # multiple of the vector length does not start on an aligned address.
+        rows = lambda start, stop: DenseMemoryLayout((16, 3), boundingBox=BoundingBox([Range(start, stop), Range(0, 3)]))
+        assert rows(1, 13).alignedStride() is False
+        assert rows(4, 12).alignedStride() is True
+
+    def test_windows_that_start_between_two_vectors(self, arch):
+        ml = DenseMemoryLayout((16, 3))
+        assert ml.subslice(0, 1, 9).alignedStride() is False
+        assert ml.subslice(0, 4, 12).alignedStride() is True
+        assert ml.subslice(1, 1, 2).alignedStride() is True
+
     def test_may_vectorize_when_dim_is_aligned(self, arch):
         ml = DenseMemoryLayout((8, 3))  # 8 is a multiple of 4
         assert ml.mayVectorizeDim(0) is True

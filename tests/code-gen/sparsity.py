@@ -62,3 +62,11 @@ def add(g):
   _(C4['ijXY'] <= YA['Zik'] * YB['kXY'] * YC['Zkj'])
   _(ZC['abcxyz'] <= ZA['abcijk'] * ZB['ijkxyz'])
   _(ZC['abcxyz'] <= ZA['aibjck'] * ZB['zkyjxi'])
+
+  # a product at each of K points, of the same pattern at all of them
+  K = 8
+  R = Tensor('R', (K, N, N), spp=np.broadcast_to(checkerboard((N, N)), (K, N, N)).copy(), memoryLayoutClass=PatternMemoryLayout)
+  P = Tensor('P', (K, N))
+  P2 = Tensor('P2', (K, N))
+  _(P2['kj'] <= P['ki'] * R['kij'])
+  _(P2['kj'] <= P2['kj'] + 2.0 * P['ki'] * R['kij'])

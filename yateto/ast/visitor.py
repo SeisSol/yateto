@@ -95,10 +95,16 @@ class UseDeviceLayouts(Visitor):
     node.onDevice = True
 
 class FindIndexPermutations(Visitor):
+  """`pointwise`: the generator writes the products at points as loops over
+  the points, see ast.node.LoopOverGEMM."""
+
   class Variant(object):
     def __init__(self, cost, choices):
       self._cost = cost
       self._choices = choices
+
+  def __init__(self, pointwise=False):
+    self._pointwise = pointwise
 
   def findVariants(self, node):
     permutationVariants = dict()
@@ -215,7 +221,7 @@ class FindIndexPermutations(Visitor):
       rV = permutationVariants[node.rightTerm()]
       for Aind in sorted(lV):
         for Bind in sorted(rV):
-          log = LoG(node, Aind, Bind, C)
+          log = LoG(node, Aind, Bind, C, self._pointwise)
           if log is not None:
             cost = log.cost() + lV[Aind]._cost + rV[Bind]._cost
             if cost < minCost:

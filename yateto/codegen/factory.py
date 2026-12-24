@@ -322,7 +322,8 @@ class OptimizedKernelFactory(KernelFactory):
       loopIndices = node.loopIndices(),
       transA = node.transA(),
       transB = node.transB(),
-      prefetchName = prefetchName
+      prefetchName = prefetchName,
+      pointwise = node.pointwise()
     )
     generator = log.generator(self._arch, description, self._target, self._attrs)
     return self._conditional(condition, lambda: generator.generate(self._cpp, routineCache, gemm_cfg))

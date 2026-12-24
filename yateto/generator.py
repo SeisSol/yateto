@@ -116,6 +116,9 @@ class Kernel(object):
       nonZeroFlops.append(ComputeOptimalFlopCount().visit(ast))
     self.nonZeroFlops = sum(nonZeroFlops)
 
+    # a device generator looks for the points itself
+    pointwise = self.target == 'cpu'
+
     tmpASTs = list()
     prefetch = copy.copy(self._prefetch)
     for ast in self.ast:
@@ -123,9 +126,9 @@ class Kernel(object):
       ast = StrengthReduction(estimator, productsAsGemms).visit(ast)
       ast = FindContractions().visit(ast)
       ast = ComputeMemoryLayout().visit(ast)
-      permutationVariants = FindIndexPermutations().visit(ast)
+      permutationVariants = FindIndexPermutations(pointwise).visit(ast)
       ast = SelectIndexPermutations(permutationVariants).visit(ast)
-      ast = ImplementContractions().visit(ast)
+      ast = ImplementContractions(pointwise).visit(ast)
       ast = SetDatatype().visit(ast)
       if self._prefetch is not None:
         prefetchCapabilities = FindPrefetchCapabilities().visit(ast)

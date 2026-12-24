@@ -1,6 +1,7 @@
 import copy
 from ..common import *
 from .generic import Generic
+from .pointwise import Pointwise
 
 class Description(object):
   def __init__(self,
@@ -12,7 +13,8 @@ class Description(object):
                loopIndices,
                transA,
                transB,
-               prefetchName):
+               prefetchName,
+               pointwise = False):
     self.alpha = alpha
     self.add = add
     self.result = result
@@ -22,6 +24,7 @@ class Description(object):
     self.transA = transA
     self.transB = transB
     self.prefetchName = prefetchName
+    self.pointwise = pointwise
 
     rA = loopRanges(self.leftTerm, self.loopIndices)
     rB = loopRanges(self.rightTerm, self.loopIndices)
@@ -66,4 +69,5 @@ class Description(object):
 
 
 def generator(arch, descr, target, attrs=None):
-  return Generic(arch, descr, target, attrs)
+  pointwise = Pointwise.of(descr) if descr.pointwise else None
+  return pointwise or Generic(arch, descr, target, attrs)

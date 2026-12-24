@@ -235,9 +235,12 @@ class AssignPrefetch(Transformer):
     return self._assigned
 
 class ImplementContractions(Transformer):
+  def __init__(self, pointwise=False):
+    self._pointwise = pointwise
+
   def visit_Contraction(self, node):
     self.generic_visit(node)
-    newNode = LoG(node)
+    newNode = LoG(node, pointwise=self._pointwise)
     newNode.setEqspp( node.eqspp() )
     newNode.computeMemoryLayout()
     return newNode

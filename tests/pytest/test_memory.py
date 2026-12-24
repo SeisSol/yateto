@@ -16,6 +16,8 @@ The layout drives:
 """
 from __future__ import annotations
 
+import itertools
+
 import pytest
 
 from yateto.ast.indices import BoundingBox, Indices, Range
@@ -227,6 +229,18 @@ class TestPermutation:
         assert pm.bbox()[0] == Range(0, 5)
         assert pm.bbox()[1] == Range(1, 3)
         assert pm.bbox()[2] == Range(0, 4)
+
+    @pytest.mark.parametrize("axis", range(3))
+    @pytest.mark.parametrize("permutation", list(itertools.permutations(range(3))))
+    def test_a_window_goes_with_its_axis(self, axis, permutation):
+        """A cyclic permutation is not its own inverse: the window has to be
+        looked up in it, or it ends up on another axis."""
+        base = DenseMemoryLayout((4, 5, 6))
+        window = base.subslice(axis, 1, 3).permuted(permutation)
+        expected = base.permuted(permutation).subslice(permutation.index(axis), 1, 3)
+        assert window.shape() == expected.shape()
+        for entry in np.ndindex(*expected.shape()):
+            assert window.address(entry) == expected.address(entry)
 
 
 # ---------------------------------------------------------------------------

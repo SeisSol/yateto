@@ -387,3 +387,22 @@ class TestSlicedOperandsOfASparseProduct:
         (view,) = list(slices(kernel.ast[0]))
         # T's two non-zeros in the window are in rows 1 and 4
         assert str(BoundingBox.fromSpp(view.eqspp())) == 'BoundingBox(Range(1, 5), Range(0, 2))'
+
+    @pytest.mark.parametrize('columns', [3, 4, 5])
+    def test_a_window_of_the_last_axis_leads_its_products(self, arch, tmp_path, columns):
+        """The indices of a product are sorted, upper case first: the window of
+        one column leads it. As wide as a vector, the axis under the window
+        lets the product have an aligned stride there, and the order of the
+        result turns it, by a cyclic permutation."""
+        Q, R = (Tensor(name, (3, 3, columns)) for name in 'QR')
+        n = Tensor('n', ())
+
+        def column(i):
+            return Q['stV'].subselect('V', i)
+
+        code = self.emit(arch, R['stV'].subselect('V', 1)
+                         <= column(1) - 2.0 * n[''] * (n[''] * column(1) + n[''] * column(2)),
+                         tmp_path)
+        body = code[code.index('k::execute'):]
+        # Q and R have 3 rows and 3 columns in front of the axis of the window
+        assert re.search(r'\bQ\[', body) and re.search(r'\bR\[', body)

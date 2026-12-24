@@ -248,9 +248,9 @@ class MemoryLayout(ABC):
     return sys.maxsize
 
   def storesOutside(self, rowRange, colRange):
-    """Whether the layout stores entries in the columns `colRange` outside the
-    rows `rowRange`, which `entries` lists as well. Only a layout that keeps
-    whole columns does."""
+    """Whether the layout stores values of entries outside the rows `rowRange`
+    among those of the columns `colRange` (see `countedEntries` of the sparse
+    layouts). A dense one has a stride for them."""
     return False
 
   def sparsityBlockShape(self):
@@ -635,6 +635,12 @@ class CSCMemoryLayout(MemoryLayout):
       e.extend([(self._rowIndex[i]-rowRange.start, col-colRange.start) for i in range(self._colPtr[col], self._colPtr[col+1])])
     return e
 
+  def countedEntries(self, rowRange, colRange):
+    """See `PatternMemoryLayout.countedEntries`; `entries` lists those outside the
+    rows already."""
+    entries = self.entries(rowRange, colRange)
+    return (int(self._colPtr[colRange.start]), entries) if entries else None
+
   def entriesRel(self, *rng):
     entries = self.entries(*rng)
     return list(enumerate(entries))
@@ -793,6 +799,41 @@ class PatternMemoryLayout(MemoryLayout):
     offset = self.subtensorOffset(tuple(r.start for r in rng))
     return [(self._pattern[ex] - 1 - offset, tuple(e - r.start for e,r in zip(ex, rng))) for ex in self._nonzeros if
       all(e >= r.start and e < r.stop for e,r in zip(ex, rng))]
+
+  def countedEntries(self, rowRange, colRange):
+    """The entries of a window of a sparse matrix as a tool has to be told them
+    that finds their values by counting: column by column, the rows of each
+    ascending.
+
+    Returns the position of the value of the first entry, and the entries. Where
+    the layout keeps values of rows outside the window between those of two
+    columns, the first of these columns has as many entries below the window,
+    which a tool counts and does not read. None where the values of one column
+    lie apart, or in another order: no pattern tells that. The slices through a
+    sparse tensor of a higher rank are such matrices. None as well where the
+    window has no entry."""
+    first = None
+    counted = []
+    behind = column = 0
+    for entry in self._nonzeros:
+      row, col = entry
+      if not (rowRange.start <= row < rowRange.stop and colRange.start <= col < colRange.stop):
+        continue
+      position = int(self._pattern[entry]) - 1
+      if first is None:
+        first = behind = position
+      between = position - behind
+      if between < 0 or (between > 0 and col == column):
+        return None
+      counted.extend((rowRange.size() + i, column - colRange.start) for i in range(between))
+      counted.append((row - rowRange.start, col - colRange.start))
+      behind = position + 1
+      column = col
+    return None if first is None else (first, counted)
+
+  def storesOutside(self, rowRange, colRange):
+    counted = self.countedEntries(rowRange, colRange)
+    return counted is not None and any(row >= rowRange.size() for row, _ in counted[1])
 
   def alignedStride(self):
     return self.aligned
@@ -1116,6 +1157,9 @@ class MemoryLayoutView(MemoryLayout):
 
   def entries(self, *rng):
     return self.base.entries(*self._shiftedRanges(rng))
+
+  def countedEntries(self, *rng):
+    return self.base.countedEntries(*self._shiftedRanges(rng))
 
   def storesOutside(self, *rng):
     return self.base.storesOutside(*self._shiftedRanges(rng))

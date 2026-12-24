@@ -8,10 +8,7 @@ GEMMs of the products where the points differ too much for such loops.
 """
 from __future__ import annotations
 
-import pathlib
 import re
-import shutil
-import subprocess
 
 import numpy as np
 import pytest
@@ -24,12 +21,18 @@ from yateto.memory import CSCMemoryLayout, PatternMemoryLayout
 from yateto.type import Datatype
 
 
-INCLUDE = pathlib.Path(__file__).resolve().parents[2] / 'include'
+# the layouts of the tensors a test makes align to an architecture
+pytestmark = pytest.mark.usefixtures('arch')
+
 SIZES = {'k': 16, 'l': 3, 'm': 10, 'q': 9, 'p': 9, 'r': 5}
 
 
 def indices(names):
     return Indices(names, [SIZES[name] for name in names])
+
+
+def loopsOverThePoints(code):
+    return len(re.findall(r'#pragma omp simd\n *for \(int _k = 0;', code))
 
 
 def blocks(points, sizes=(6, 3)):
@@ -102,7 +105,8 @@ class TestLoops:
     def test_the_values_at_the_points_have_the_points_first(self, tmp_path):
         """so that the GEMM before takes them together as well"""
         code = body(generate(tmp_path, self.kernels(16)), 'rotate')
-        assert '_tmp0[0 + 1*m + 16*n] += V[0 + 1*m + 16*k]' in code
+        assert 'double _sum1 = V[0 + 1*m + 16*0] * I[0 + 1*0 + 10*1];' in code
+        assert '_tmp0[0 + 1*m + 16*1] = _sum1;' in code
 
     def test_a_pattern_that_differs_between_the_points_stays_as_it_was(self, tmp_path):
         spp = blocks(16)
@@ -110,15 +114,6 @@ class TestLoops:
         A, O = Tensor('A', (16, 9)), Tensor('O', (16, 9))
         code = body(generate(tmp_path, {'k': O['kp'] <= A['kq'] * rotation(16, spp=spp)['kqp']}), 'k')
         assert 'constexpr int _k = 3;' in code
-
-
-STUB = """
-#pragma once
-#include <cstdio>
-namespace CxxTest { struct TestSuite { static inline int failures = 0; }; }
-#define TS_ASSERT_LESS_THAN(a, b) \\
-  if (!((a) < (b))) { std::printf("%s: %g\\n", __func__, static_cast<double>(a)); ++CxxTest::TestSuite::failures; }
-"""
 
 
 def everything():
@@ -193,32 +188,11 @@ def differing():
     return kernels
 
 
-@pytest.mark.skipif(shutil.which('c++') is None, reason='needs a C++ compiler')
 @pytest.mark.parametrize('arch', ['dhsw', 'sskx'])
 @pytest.mark.parametrize('which', [everything, differing])
-def test_the_kernels_give_what_the_plain_loops_give(tmp_path, which, arch):
+def test_the_kernels_give_what_the_plain_loops_give(run_unit_tests, which, arch):
     useArchitectureIdentifiedBy(arch)
     kernels = which()
-    out = tmp_path / 'gen'
-    (out / 'cxxtest').mkdir(parents=True)
-    code = generate(out, kernels, arch)
-    (out / 'cxxtest' / 'TestSuite.h').write_text(STUB)
+    code = run_unit_tests(kernels, arch)
     for name in kernels:
-        assert ('_sum' in body(code, name)) == (which is everything), name
-    tests = re.findall(r'void (test\w+)\(\)', (out / 'KernelTest.t.h').read_text())
-    assert len(tests) == len(kernels)
-    calls = '\n'.join(f'  suite.{test}();' for test in tests)
-    (tmp_path / 'main.cpp').write_text(f"""
-#include "KernelTest.t.h"
-int main() {{
-  yateto::unit_test::KernelTestSuite suite;
-{calls}
-  return CxxTest::TestSuite::failures;
-}}
-""")
-    sources = [str(tmp_path / 'main.cpp')] + [str(out / name) for name in ('init.cpp', 'tensor.cpp', 'kernel.cpp', 'pool.cpp', 'subroutine.cpp')]
-    built = subprocess.run(['c++', '-std=c++17', '-O2', '-fopenmp-simd', f'-I{INCLUDE}', f'-I{out}', *sources,
-                            '-o', str(tmp_path / 'run')], capture_output=True, text=True)
-    assert built.returncode == 0, built.stderr[-3000:]
-    ran = subprocess.run([str(tmp_path / 'run')], capture_output=True, text=True)
-    assert ran.returncode == 0, ran.stdout
+        assert (loopsOverThePoints(body(code, name)) > 0) == (which is everything), name

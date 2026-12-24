@@ -53,7 +53,7 @@ def test_a_gemm_that_does_not_prefetch_leaves_the_address_unread(tmp_path, loops
     for pointer in pointers:
         assert f'* {pointer} = ' in code
 
-    built = subprocess.run(['c++', '-std=c++17', '-fsyntax-only', '-Wall', '-Wextra', '-Werror',
+    built = subprocess.run(['c++', '-std=c++17', '-fopenmp-simd', '-fsyntax-only', '-Wall', '-Wextra', '-Werror',
                             f'-isystem{INCLUDE}', f'-I{tmp_path}', str(tmp_path / 'kernel.cpp')],
                            capture_output=True, text=True)
     assert built.returncode == 0, built.stderr

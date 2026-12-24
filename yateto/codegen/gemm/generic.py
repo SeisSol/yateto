@@ -1,21 +1,16 @@
-from ..common import forLoops
+import contextlib
+import math
+
+from ..common import hoisted
 
 class Generic(object):
-  OUTER_INDEX = 'o'
-  INNER_INDEX = 'i'
+  #: a loop over the rows of a product of two dense operands computes at most
+  #: this many columns, each of them the sum of at most this many products
+  MAX_COLUMNS = 10
+  MAX_PRODUCTS = 16
 
   def __init__(self, arch, descr):
     self._descr = descr
-
-  def _flopInit(self, beta):
-    return 0 if beta in [0.0, 1.0] else 1
-
-  def _flop(self, alpha):
-    if alpha == 0.0:
-      return 0
-    elif alpha != 1.0:
-      return 3
-    return 2
 
   @staticmethod
   def _scale(alpha):
@@ -54,7 +49,18 @@ class Generic(object):
       return self._denseAccess(term.name, offset, stride, i, j)
     return access
 
-  def _generateSparseSparse(self, cpp):
+  @staticmethod
+  def _entries(term, rows, cols, trans):
+    """(row, column, index) of the entries a sparse operand stores within
+    rows x cols. Relative to the corner, and in the orientation the GEMM reads
+    the operand in."""
+    # the entries of a layout may go beyond the end of a range
+    for idx, entry in term.memoryLayout.entriesRel(*((cols, rows) if trans else (rows, cols))):
+      i, j = entry[::-1] if trans else entry
+      if i < rows.size() and j < cols.size():
+        yield i, j, idx
+
+  def _generateSparseSparse(self, cpp, alpha):
     d = self._descr
     m, n, k = d.mnk()
 
@@ -65,129 +71,172 @@ class Generic(object):
     Baccess = self._accessFun(d.rightTerm, (k.start, n.start), d.isBCsc, d.transB)
     Caccess = self._accessFun(d.result, (m.start, n.start), False, False)
 
-    rows, cols = (k, m) if d.transA else (m, k)
-    sppA = d.leftTerm.memoryLayout.entriesRel(rows, cols)
-
-    rows, cols = (n, k) if d.transB else (k, n)
-    sppB = d.rightTerm.memoryLayout.entriesRel(rows, cols)
-
+    flops = 0
     if d.beta != 1.0:
       with cpp.For(f'int n = 0; n < {n.size()}; ++n'):
-        with cpp.For(f'int m = 0; m < {m.size()}; ++m'):
-          cpp('{} = {}{};'.format(
-              Caccess('m', 'n'),
-              d.beta,
-              ' * ' + Caccess('m', 'n') if d.beta != 0.0 else ''
-            )
-          )
+        flops += n.size() * self._sumsOfProducts(cpp, 'm', m.size(), [(Caccess('m', 'n'), [])], d.beta, alpha, self._neighbors(d.result))
 
-    # (the following loop is a bit redundant, but it works and is fast enough)
-    # note that we explicitly count all nonzero operations
+    # one statement for each entry of the result that is not zero
+    right = [[] for _ in range(k.size())]
+    for i, j, idx in self._entries(d.rightTerm, k, n, d.transB):
+      right[i].append((j, Baccess(idx)))
+    sums = dict()
+    for i, l, idx in self._entries(d.leftTerm, m, k, d.transA):
+      for j, factor in right[l]:
+        sums.setdefault((i, j), []).append(f'{Aaccess(idx)} * {factor}')
+    for (i, j), products in sums.items():
+      expression = ' + '.join(products)
+      if alpha:
+        expression = f'{alpha}({expression})'
+      cpp(f'{Caccess(i, j)} += {expression};')
+      flops += 2 * len(products) + (d.alpha != 1.0)
+    return flops
 
-    nzcount = 0
-    for idxA, entry in sppA:
-      eA = entry[::-1] if d.transA else entry
-      if eA[0] >= m.size() or eA[1] >= k.size():
-        # stored, but not in the range of the product
-        continue
-      for idxB, entry in sppB:
-        eB = entry[::-1] if d.transB else entry
+  def _neighbors(self, term, transpose=False):
+    """Whether consecutive rows of a dense operand, read as the product reads
+    it, lie next to each other in memory."""
+    return term.memoryLayout.stride()[1 if transpose else 0] == 1
 
-        if eA[1] == eB[0] and eB[1] < n.size():
-          # (i.e.: if k(A) == k(B))
+  def _sumsOfProducts(self, cpp, index, size, sums, beta, alpha, simd):
+    """Sums of products, for each value of an index: `sums` holds an entry of
+    the result and the pairs of factors for each of them.
 
-          nzcount += 1
+    There is one loop over the index, in which each sum is kept in a local and
+    stored once. Added to the result product by product, it would be read from
+    memory and written back each time, since the compiler cannot tell that no
+    operand lies where the result does.
+    """
+    d = self._descr
+    ctype = d.result.datatype.ctype()
+    if beta == 1.0:
+      sums = [(target, products) for target, products in sums if products]
+    if not sums:
+      return 0
+    names = [f'_sum{n}' for n in range(len(sums))] if len(sums) > 1 else ['_sum']
+    flops = 0
+    if simd and size > 1:
+      cpp('#pragma omp simd')
+    with cpp.For(f'int {index} = 0; {index} < {size}; ++{index}'):
+      for i in range(max(len(products) for _, products in sums)):
+        for name, (_, products) in zip(names, sums):
+          if i < len(products):
+            left, right = products[i]
+            cpp(f'{f"{ctype} {name} =" if i == 0 else f"{name} +="} {left} * {right};')
+      for name, (target, products) in zip(names, sums):
+        terms = [] if beta == 0.0 else [f'{self._scale(beta)}{target}']
+        flops += beta not in (0.0, 1.0)
+        if products:
+          terms.append(f'{alpha}{name}')
+          flops += 2 * len(products) - 1 + (d.alpha != 1.0) + (beta != 0.0)
+        cpp(f'{target} = {" + ".join(terms) or d.result.datatype.literal(0)};')
+    return size * flops
 
-          cpp( '{result} += {alpha}{a} * {b};'.format(
-                result = Caccess(eA[0], eB[1]),
-                alpha = self._scale(d.alpha),
-                a = Aaccess(idxA),
-                b = Baccess(idxB)
-              )
-            )
-
-    return nzcount * self._flop(d.alpha) + n.size() * m.size() * self._flopInit(d.beta)
-
-  def _generateSparseDense(self, cpp):
+  def _generateDenseSparse(self, cpp, alpha):
+    """A dense operand times a sparse one: a loop over the rows for each column
+    of the result."""
     d = self._descr
     m, n, k = d.mnk()
 
-    assert d.isACsc != d.isBCsc
+    Aaccess = self._accessFun(d.leftTerm, (m.start, k.start), False, d.transA)
+    Baccess = self._accessFun(d.rightTerm, (k.start, n.start), True, d.transB)
+    Caccess = self._accessFun(d.result, (m.start, n.start), False, False)
+    simd = self._neighbors(d.leftTerm, d.transA) and self._neighbors(d.result)
 
-    Aaccess = self._accessFun(d.leftTerm, (m.start, k.start), d.isACsc, d.transA)
-    Baccess = self._accessFun(d.rightTerm, (k.start, n.start), d.isBCsc, d.transB)
+    columns = [[] for _ in range(n.size())]
+    for i, j, idx in self._entries(d.rightTerm, k, n, d.transB):
+      columns[j].append((Aaccess('m', i), Baccess(idx)))
+    return sum(self._sumsOfProducts(cpp, 'm', m.size(), [(Caccess('m', column), products)], d.beta, alpha, simd)
+               for column, products in enumerate(columns))
+
+  def _generateSparseDense(self, cpp, alpha):
+    """A sparse operand times a dense one: for each column of the result, its
+    rows in blocks.
+
+    Rows next to each other that read the same columns of the sparse operand,
+    and find their entries next to each other as well, form a block, which is
+    dense. A loop over its rows takes several at once.
+    """
+    d = self._descr
+    m, n, k = d.mnk()
+
+    Aaccess = self._accessFun(d.leftTerm, (m.start, k.start), True, d.transA)
+    Baccess = self._accessFun(d.rightTerm, (k.start, n.start), False, d.transB)
     Caccess = self._accessFun(d.result, (m.start, n.start), False, False)
 
-    if d.isACsc:
-      rows, cols = (k, m) if d.transA else (m, k)
-      spp = d.leftTerm.memoryLayout.entriesRel(rows, cols)
-      sparse = Aaccess
-      result = lambda e: Caccess(e[0], self.OUTER_INDEX)
-      dense = lambda e: Baccess(e[1], self.OUTER_INDEX)
-      sizes = {0: m.size(), 1: k.size(), self.OUTER_INDEX: n.size(), self.INNER_INDEX: m.size()}
-      trans = d.transA
-    elif d.isBCsc:
-      rows, cols = (n, k) if d.transB else (k, n)
-      spp = d.rightTerm.memoryLayout.entriesRel(rows, cols)
-      sparse = Baccess
-      result = lambda e: Caccess(self.OUTER_INDEX, e[1])
-      dense = lambda e: Aaccess(self.OUTER_INDEX, e[0])
-      sizes = {0: k.size(), 1: n.size(), self.OUTER_INDEX: m.size(), self.INNER_INDEX: n.size()}
-      trans = d.transB
+    rows = [[] for _ in range(m.size())]
+    for i, j, idx in self._entries(d.leftTerm, m, k, d.transA):
+      rows[i].append((j, idx))
+    blocks = []
+    for row, entries in enumerate(rows):
+      if blocks and self._neighbors(d.result):
+        first, size, given = blocks[-1]
+        if entries == [(column, idx + size) for column, idx in given]:
+          blocks[-1] = (first, size + 1, given)
+          continue
+      blocks.append((row, 1, entries))
 
-    with cpp.For('int {0} = 0; {0} < {1}; ++{0}'.format(self.OUTER_INDEX, sizes[self.OUTER_INDEX])):
-      if d.beta != 1.0:
-        with cpp.For('int {0} = 0; {0} < {1}; ++{0}'.format(self.INNER_INDEX, sizes[self.INNER_INDEX])):
-          CAddr = result([self.INNER_INDEX, self.INNER_INDEX])
-          cpp('{} = {}{};'.format(
-              CAddr,
-              d.beta,
-              ' * ' + CAddr if d.beta != 0.0 else ''
-            )
-          )
-      for idx, entry in spp:
-        e = entry[::-1] if trans else entry
-        if e[0] < sizes[0] and e[1] < sizes[1]:
-          cpp( '{result} += {alpha}{dense} * {sparse};'.format(
-              result = result(e),
-              alpha = self._scale(d.alpha),
-              dense = dense(e),
-              sparse = sparse(idx)
-            )
-          )
+    flops = 0
+    with cpp.For(f'int n = 0; n < {n.size()}; ++n'):
+      for first, size, entries in blocks:
+        target = Caccess(f'({first} + m)' if size > 1 else first, 'n')
+        products = [(Aaccess(f'{idx} + m' if size > 1 else idx), Baccess(column, 'n')) for column, idx in entries]
+        flops += n.size() * self._sumsOfProducts(cpp, 'm', size, [(target, products)], d.beta, alpha, True)
+    return flops
 
-    return sizes[self.OUTER_INDEX] * (sizes[self.INNER_INDEX] * self._flopInit(d.beta) + self._flop(d.alpha) * len(spp))
+  @staticmethod
+  def _blocks(size, limit):
+    """`size` values in blocks of one size, at most `limit`, and what remains
+    as another: the first value, the size and the number of the blocks."""
+    if size == 0:
+      return []
+    length = math.ceil(size / math.ceil(size / limit))
+    count, rest = divmod(size, length)
+    return [(0, length, count)] + ([(size - rest, rest, 1)] if rest > 0 else [])
 
-  def _generateDenseDense(self, cpp):
+  @staticmethod
+  @contextlib.contextmanager
+  def _overBlocks(cpp, index, first, length, count):
+    """A loop over blocks, unless there is only one, and the values of the
+    index in a block."""
+    if count == 1:
+      yield range(first, first + length)
+    else:
+      with cpp.For(f'int {index} = 0; {index} < {count * length}; {index} += {length}'):
+        yield [f'({index} + {i})' for i in range(length)]
+
+  def _generateDenseDense(self, cpp, alpha):
+    """Two dense operands: loops over the rows, for several columns of the
+    result at a time.
+
+    A sum on its own keeps the processor waiting for its last addition, while
+    several can be added to side by side, and read the left operand once for
+    all of them. Only a few columns of that operand are taken in one loop, so
+    that the statements of a large product do not grow with its size.
+    """
     d = self._descr
     m, n, k = d.mnk()
 
     Aaccess = self._accessFun(d.leftTerm, (m.start, k.start), False, d.transA)
     Baccess = self._accessFun(d.rightTerm, (k.start, n.start), False, d.transB)
     Caccess = self._accessFun(d.result, (m.start, n.start), False, False)
+    simd = self._neighbors(d.leftTerm, d.transA) and self._neighbors(d.result)
 
-    with cpp.For('int n = 0; n < {0}; ++n'.format(n.size())):
-      if d.beta != 1.0:
-        with cpp.For('int m = 0; m < {0}; ++m'.format(m.size())):
-          cpp('{} = {}{};'.format(
-              Caccess('m', 'n'),
-              d.beta,
-              ' * ' + Caccess('m', 'n') if d.beta != 0.0 else ''
-            )
-          )
-      with cpp.For('int k = 0; k < {0}; ++k'.format(k.size())):
-        # neither the element of B nor the scale factor depends on m, so both
-        # are read and multiplied once per column of A rather than once per
-        # entry of it -- and the inner loop is then an axpy over m
-        # `auto`, so that the operand keeps the type the whole expression used
-        # to promote it to -- an integer tensor with a floating scale factor
-        # would otherwise be truncated one multiplication too early
-        cpp(f'auto const _b = {self._scale(d.alpha)}{Baccess("k", "n")};')
-        with cpp.For('int m = 0; m < {0}; ++m'.format(m.size())):
-          cpp('{C} += {A} * _b;'.format(C = Caccess('m', 'n'), A = Aaccess('m', 'k')))
-
-    return (m.size() * n.size() * (self._flopInit(d.beta) + 2 * k.size())
-            + n.size() * k.size() * (0 if d.alpha == 1.0 else 1))
+    flops = 0
+    beta = d.beta
+    parts = self._blocks(k.size(), self.MAX_PRODUCTS)
+    if sum(count for _, _, count in parts) != 1:
+      # the sums come in parts, each of which adds to the result
+      if beta != 1.0:
+        with cpp.For(f'int n = 0; n < {n.size()}; ++n'):
+          flops += n.size() * self._sumsOfProducts(cpp, 'm', m.size(), [(Caccess('m', 'n'), [])], beta, alpha, self._neighbors(d.result))
+      beta = 1.0
+    for columns in self._blocks(n.size(), self.MAX_COLUMNS):
+      with self._overBlocks(cpp, 'n', *columns) as ns:
+        for part in parts:
+          with self._overBlocks(cpp, 'k', *part) as ks:
+            sums = [(Caccess('m', j), [(Aaccess('m', i), Baccess(i, j)) for i in ks]) for j in ns]
+            flops += columns[-1] * part[-1] * self._sumsOfProducts(cpp, 'm', m.size(), sums, beta, alpha, simd)
+    return flops
 
   def _immediateEntries(self, term, rows, cols, trans):
     """(row, column, number) of an immediate operand within rows x cols.
@@ -200,11 +249,8 @@ class Generic(object):
     ml = term.memoryLayout
     numbers = term.immediate
     if ml.isSparse():
-      stored = (cols, rows) if trans else (rows, cols)
-      for idx, entry in ml.entriesRel(*stored):
-        i, j = entry[::-1] if trans else entry
-        if i < rows.size() and j < cols.size():
-          yield i, j, numbers[idx]
+      for i, j, idx in self._entries(term, rows, cols, trans):
+        yield i, j, numbers[idx]
       return
     corner = (cols.start, rows.start) if trans else (rows.start, cols.start)
     offset = ml.subtensorOffset(corner)
@@ -332,10 +378,11 @@ class Generic(object):
     if d.leftTerm.immediate is not None or d.rightTerm.immediate is not None:
       return self._generateImmediate(cpp)
 
-    if d.isACsc and d.isBCsc:
-      return self._generateSparseSparse(cpp)
-
-    if d.isACsc or d.isBCsc:
-      return self._generateSparseDense(cpp)
-
-    return self._generateDenseDense(cpp)
+    product = {
+      (True, True): self._generateSparseSparse,
+      (True, False): self._generateSparseDense,
+      (False, True): self._generateDenseSparse,
+      (False, False): self._generateDenseDense,
+    }[d.isACsc, d.isBCsc]
+    with hoisted(cpp, d.result.datatype, d.alpha, '_alpha') as alpha:
+      return product(cpp, '' if d.alpha == 1.0 else f'{alpha} * ')

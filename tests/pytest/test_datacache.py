@@ -721,8 +721,8 @@ class TestATensorCanBeHeldAtTheHostsWidth:
         arch = useArchitectureIdentifiedBy('shsw', 'sgfx90a', 'hip')
         _, kernel_cpp = self._generate(tmp_path, alignmentArch=arch.hostAlignment)
 
-        assert '40*k' in kernel_cpp
-        assert '64*k' not in kernel_cpp
+        assert '40*1]' in kernel_cpp
+        assert '64*1]' not in kernel_cpp
 
 
 class TestTheHostsWidth:

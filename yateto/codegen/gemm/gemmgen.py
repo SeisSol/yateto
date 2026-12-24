@@ -403,6 +403,41 @@ def pspammCapabilities(cmd):
     return {}
   return capabilities if isinstance(capabilities, dict) else {}
 
+def pspammArch(host, rows, datatype, masked=()):
+  """How PSpaMM calls the architecture `host` for a product with `rows` rows of
+  `datatype`, or None where it cannot do one.
+
+  Without masks, PSpaMM only takes whole vectors of rows. The rows fill those of
+  the host, unless the build aligns to less: with two fused simulations in
+  double precision, say, whose rows are the simulations. AVX2 and LASX have
+  vectors of half the width as well, and the widest ones that fit are taken.
+
+  `masked` lists the architectures (hsw for AVX2) on which the routine of this
+  product takes any number of rows all the same, see `PSpaMM.masked`.
+  """
+  size = rows * datatype.size()
+  if host in ['hsw', 'naples', 'rome', 'milan', 'avx2-256']:
+    # names are Zen1, Zen2, Zen3, respectively
+    # no explicit support for these archs yet, but they have the same instruction sets (AVX2+FMA3) that HSW also needs
+    return 'hsw' if 'hsw' in masked or size % 32 == 0 else 'hsw128' if size % 16 == 0 else None
+  if host == 'avx2-128':
+    return 'hsw128' if 'hsw' in masked or size % 16 == 0 else None
+  if host == 'lasx':
+    return 'lasx' if size % 32 == 0 else 'lsx' if size % 16 == 0 else None
+  if host == 'lsx':
+    return 'lsx' if size % 16 == 0 else None
+  if host in ['thunderx2t99', 'neon'] or host.startswith('apple-m'):
+    return 'arm' if size % 16 == 0 else None
+  if host == 'a64fx':
+    return 'arm_sve512'
+  if host.startswith('sve'):
+    return f'arm_{host}' # TODO(David): rename to sveLEN only
+  if host in ['bergamo', 'turin']:
+    return 'skx'
+  if host.startswith('avx10'):
+    return 'knl' + host[6:]
+  return host
+
 class ExecuteGemmGen(RoutineGenerator):
   def __init__(self, arch, gemmDescr, sppA, sppARows, sppB, sppBRows, gemm_cfg, valuesA=None):
     """valuesA, by the entries of sppA, are the values of a sparse A for the
@@ -418,6 +453,7 @@ class ExecuteGemmGen(RoutineGenerator):
     self._mode = gemm_cfg.operation_name
     self._cmd = gemm_cfg.cmd
     self._blockSize = gemm_cfg.blockSize(gemmDescr['M'], gemmDescr['N'], gemmDescr['K']) if hasattr(gemm_cfg, 'blockSize') else dict()
+    self._masked = gemm_cfg.masked(valuesA is not None, sppB is not None, gemmDescr['datatypeC']) if hasattr(gemm_cfg, 'masked') else ()
 
   def __eq__(self, other):
     return self._arch == other._arch and \
@@ -478,23 +514,8 @@ Stderr: {result.stderr}""")
         Datatype.F64: 'D'
       }[self._gemmDescr['datatypeC']]
 
-      pspamm_arch = cpu_arch
-      if cpu_arch == 'a64fx':
-        pspamm_arch = 'arm_sve512'
-      elif cpu_arch in ['thunderx2t99', 'neon'] or cpu_arch.startswith('apple-m'):
-        pspamm_arch = 'arm'
-      elif cpu_arch.startswith('sve'):
-        pspamm_arch = f'arm_{cpu_arch}' # TODO(David): rename to sveLEN only
-      elif cpu_arch in ['naples', 'rome', 'milan']:
-        # names are Zen1, Zen2, Zen3, respectively
-        # no explicit support for these archs yet, but they have the same instruction sets (AVX2+FMA3) that HSW also needs
-        pspamm_arch = 'hsw'
-      elif cpu_arch in ['bergamo', 'turin']:
-        pspamm_arch = 'skx'
-      elif cpu_arch.startswith('avx2'):
-        pspamm_arch = 'hsw' + cpu_arch[5:]
-      elif cpu_arch.startswith('avx10'):
-        pspamm_arch = 'knl' + cpu_arch[6:]
+      pspamm_arch = pspammArch(cpu_arch, self._gemmDescr['M'], self._gemmDescr['datatypeC'], self._masked)
+      assert pspamm_arch is not None, 'PSpaMM.supported tells which products it can do'
       argList = [
         self._cmd,
         self._gemmDescr['M'],

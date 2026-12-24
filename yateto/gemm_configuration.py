@@ -337,19 +337,32 @@ class PSpaMM(CodeGenerator):
     itself."""
     return not sparseA.dense and sparseA.constant and bool(self.capabilities().get('abake'))
 
+  def masked(self, baked, sparseB, datatype):
+    """The architectures on which a routine takes rows that fill a part of a
+    vector even where there are no masks for whole kernels. For an A whose
+    values it builds in (`baked`), PSpaMM has a kernel of its own (ELLPACK),
+    for a dense B in single and double precision, whose loads and stores of the
+    last rows are masked on AVX2 as well."""
+    if not baked or sparseB or datatype not in [Datatype.F32, Datatype.F64]:
+      return ()
+    return tuple(self.capabilities().get('ellpack', ()))
+
   def archSupported(self):
     supported_set = {'rvv128', 'rvv256', 'rvv512', 'rvv1024', 'rvv2048', 'rvv4096', 'thunderx2t99', 'knl', 'skx', 'a64fx', 'hsw', 'naples', 'rome', 'milan', 'bergamo', 'turin', 'neon', 'sve128', 'sve256', 'sve512', 'sve1024', 'sve2048', 'apple-m1', 'apple-m2', "apple-m3", "apple-m4", 'avx2-128', 'avx2-256', 'avx10-128', 'avx10-256', 'avx10-512', 'lsx', 'lasx'}
     return self._arch.host_name.lower() in supported_set
 
   def supported(self, m, n, k, sparseA, sparseB, transA, transB, alpha,
                 beta, alignedA, alignedC, datatypeA, datatypeB, datatypeC, target):
+    from .codegen.gemm.gemmgen import pspammArch
+    baked = self.bakes(sparseA)
+    if pspammArch(self._arch.host_name.lower(), m, datatypeC, self.masked(baked, not sparseB.dense, datatypeC)) is None:
+      return False
     # NOTE: PSpaMM 0.3.0+ supports SIMD-aligned block sparsity in A (which is currently covered by sparseA + alignedA)
     # also, it supports for AVX512/10 and SVE unaligned matmuls in 0.3.1
     noAlign = self._arch.host_name.lower() in {'thunderx2t99', 'knl', 'skx', 'a64fx', 'bergamo', 'turin', 'sve128', 'sve256', 'sve512', 'sve1024', 'sve2048', 'avx10-128', 'avx10-256', 'avx10-512'}
     # PSpaMM vectorizes over rows of A: it needs whole `alignedReals`-row
     # columns, and move_register_block() raises NotImplementedError otherwise,
     # but for an A whose values it builds in, which it lays out itself.
-    baked = self.bakes(sparseA)
     vectorTile = (self._arch.alignedReals, 1)
     if not baked and not sparseA.respects(vectorTile):
       return False

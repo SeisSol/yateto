@@ -620,8 +620,9 @@ class CSCMemoryLayout(MemoryLayout):
     return len(find) == 1
 
   def subtensorOffset(self, topLeftEntry):
+    """Where the values of a window begin that `entries` counts: with the first
+    one of its first column, whichever row it is in."""
     assert topLeftEntry in self._bbox
-    assert topLeftEntry[0] <= self._bbox[0].start
     return self._colPtr[ topLeftEntry[1] ]
 
   def storesOutside(self, rowRange, colRange):
@@ -629,7 +630,9 @@ class CSCMemoryLayout(MemoryLayout):
                for col in colRange for i in range(self._colPtr[col], self._colPtr[col+1]))
 
   def entries(self, rowRange, colRange):
-    assert self._bbox[0].start >= rowRange.start
+    """All entries of the columns `colRange` in the order of their values, relative
+    to the corner of the window: also those outside the rows `rowRange`, above
+    them with a negative row."""
     e = list()
     for col in colRange:
       e.extend([(self._rowIndex[i]-rowRange.start, col-colRange.start) for i in range(self._colPtr[col], self._colPtr[col+1])])
@@ -637,9 +640,11 @@ class CSCMemoryLayout(MemoryLayout):
 
   def countedEntries(self, rowRange, colRange):
     """See `PatternMemoryLayout.countedEntries`; `entries` lists those outside the
-    rows already."""
+    rows already. No pattern has the ones above the window."""
     entries = self.entries(rowRange, colRange)
-    return (int(self._colPtr[colRange.start]), entries) if entries else None
+    if not entries or any(row < 0 for row, _ in entries):
+      return None
+    return int(self._colPtr[colRange.start]), entries
 
   def entriesRel(self, *rng):
     entries = self.entries(*rng)

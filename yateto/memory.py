@@ -319,7 +319,8 @@ class DenseMemoryLayout(MemoryLayout):
       warnings.warn('An aligned stride needs an architecture to align against: pass alignmentArch, or set a default with MemoryLayout.setAlignmentArch(arch).', UserWarning)
 
   def alignedStride(self):
-    """Whether the distance between two columns is a multiple of the alignment.
+    """Whether the distance between two columns is a multiple of the alignment,
+    and a row on one if and only if its number is.
 
     A tensor without axes has no columns and hence no such distance. That is
     not a promise that happens to be false, it is the absence of one, and the
@@ -329,7 +330,9 @@ class DenseMemoryLayout(MemoryLayout):
       return False
     ldOk = self._stride[0] == 1 and (len(self._stride) == 1 or self._alignmentArch.checkAlignment(self._stride[1]))
     localOk = self._alignmentArch.checkAlignment(self._bbox[0].stop - self._bbox[0].start)
-    return ldOk and localOk
+    # the first row stored lies on a multiple, whatever its number
+    startOk = self._alignmentArch.checkAlignment(self._bbox[0].start)
+    return ldOk and localOk and startOk
 
   def mayVectorizeDim(self, dim):
     if self._alignmentArch is None or dim >= len(self._bbox):
@@ -1005,7 +1008,9 @@ class MemoryLayoutView(MemoryLayout):
     return self.base.subtensorOffset(self.relidx(topLeftEntry))
 
   def alignedStride(self):
-    return self.base.alignedStride() and (self.index != 0 or self._alignmentArch.checkAlignment(self.end - self.start))
+    # rows count from the start of the window, so it has to be on a multiple, too
+    return self.base.alignedStride() and (self.index != 0 or (
+      self._alignmentArch.checkAlignment(self.start) and self._alignmentArch.checkAlignment(self.end - self.start)))
 
   def fromSpp(self):
     # cannot be implemented. Call should result in error.

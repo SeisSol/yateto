@@ -1154,7 +1154,8 @@ class MemoryLayoutView(MemoryLayout):
     return self.base.storage()
 
   def permuted(self, permutation):
-    return MemoryLayoutView(self.base.permuted(permutation), permutation[self.index], self.start, self.end)
+    # axis i of the result is axis permutation[i] of this layout, so the window moves to where its axis goes
+    return MemoryLayoutView(self.base.permuted(permutation), tuple(permutation).index(self.index), self.start, self.end)
 
   def _shiftedRanges(self, rng):
     return [Range(r.start + self.start, r.stop + self.start) if self.index == i else r

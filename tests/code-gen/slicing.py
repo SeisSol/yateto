@@ -70,3 +70,14 @@ def add(g):
     stored[:, :rows, :] = 1.0
     U = Tensor(f'U({rows})', (2, 10, 4), spp=stored)
     _(X['slp'] <= U['slq'].subslice('l', 4, 10) * V['qp'])
+
+  # The indices of a product are sorted, upper case first, so the window of one
+  # column leads this one. Its temporaries are laid out along that axis, and the
+  # order of the result turns them by a cyclic permutation: the window goes to
+  # where its axis goes. (4 and 8 columns fill a vector.)
+  weight = Tensor('weight', ())
+  for columns in (3, 4, 8):
+    F, G = (Tensor(f'{name}({columns})', (3, 3, columns)) for name in 'FG')
+    column = lambda i: F['stV'].subselect('V', i)
+    _(G['stV'].subselect('V', 1)
+      <= column(1) - 2.0 * weight[''] * (weight[''] * column(1) + weight[''] * column(2)))

@@ -176,6 +176,42 @@ class TestFusion:
         assert ml.mayFuse([0, 2]) is False
 
 
+class TestDefuse:
+    """A GEMM runs over several indices as over one. The ranges of these say
+    which box of its result it writes; the rest is cleared before."""
+
+    @staticmethod
+    def window():
+        from yateto.memory import MemoryLayoutView
+
+        # rows 4 to 9 of ten, each of two entries
+        return MemoryLayoutView(DenseMemoryLayout((2, 10, 3)), 1, 4, 10)
+
+    def test_a_view_counts_from_the_start_of_its_window(self):
+        ranges = self.window().defuse(Range(0, 12), Indices('slq', (2, 6, 3)), {'s', 'l'})
+        assert ranges == {'s': Range(0, 2), 'l': Range(0, 6)}
+
+    # six entries are three rows of two, not a row of six
+    @pytest.mark.parametrize('rows', [1, 3, 4, 5])
+    def test_a_range_may_end_before_the_window(self, rows):
+        ranges = self.window().defuse(Range(0, 2 * rows), Indices('slq', (2, 6, 3)), {'s', 'l'})
+        assert ranges == {'s': Range(0, 2), 'l': Range(0, rows)}
+
+    def test_a_view_of_a_view(self):
+        from yateto.memory import MemoryLayoutView
+
+        inner = MemoryLayoutView(self.window(), 1, 2, 5)
+        ranges = inner.defuse(Range(0, 4), Indices('slq', (2, 3, 3)), {'s', 'l'})
+        assert ranges == {'s': Range(0, 2), 'l': Range(0, 2)}
+
+    def test_a_view_of_another_index_passes_it_on(self):
+        from yateto.memory import MemoryLayoutView
+
+        view = MemoryLayoutView(DenseMemoryLayout((2, 10, 3)), 2, 1, 3)
+        ranges = view.defuse(Range(0, 20), Indices('slq', (2, 10, 2)), {'s', 'l'})
+        assert ranges == {'s': Range(0, 2), 'l': Range(0, 10)}
+
+
 # ---------------------------------------------------------------------------
 # Permutation
 # ---------------------------------------------------------------------------

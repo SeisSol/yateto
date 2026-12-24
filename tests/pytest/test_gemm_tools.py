@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from yateto import Generator, GlobalRoutineCache, Tensor, useArchitectureIdentifiedBy
+from yateto import Generator, GlobalRoutineCache, Tensor, aspp, useArchitectureIdentifiedBy
 from yateto.ast.indices import Indices, Range
 from yateto.gemm_configuration import DENSE, LIBXSMM, GeneratorCollection, PSpaMM, Sparsity
 from yateto.memory import CSCMemoryLayout, PatternMemoryLayout
@@ -143,6 +143,38 @@ class TestAWindowOfALayoutByPattern:
         assert window.outside and not window.scattered
         assert not libxsmmTakes(window)
         assert pspammTakes(window)
+
+
+class TestAWindowOfAColumnLayout:
+    spp = np.array([[0, 1, 0, 1],
+                    [1, 0, 0, 1],
+                    [1, 1, 0, 0],
+                    [1, 0, 1, 1]])
+
+    def test_the_values_are_found_by_counting_or_not_at_all(self):
+        layout = CSCMemoryLayout(aspp.general(self.spp))
+
+        for start in range(4):
+            for stop in range(start + 1, 5):
+                for left in range(4):
+                    for right in range(left + 1, 5):
+                        rows, cols = Range(start, stop), Range(left, right)
+                        found = byCounting(layout, rows, cols)
+                        stored = {(int(r) - start, int(c) - left): layout.address((r, c))
+                                  for r, c in np.argwhere(self.spp)
+                                  if start <= r < stop and left <= c < right}
+                        above = self.spp[:start, left:right].any()
+                        assert found == ({} if above else stored)
+                        assert Sparsity.of(layout, rows, cols).scattered == (
+                            above or not self.spp[:, left:right].any())
+
+    def test_the_own_loops_step_over_all_entries_outside(self):
+        layout = CSCMemoryLayout(aspp.general(self.spp))
+        rows, cols = Range(1, 3), Range(0, 4)
+        first = layout.subtensorOffset((1, 0))
+
+        assert {(i + 1, j): first + index for index, (i, j) in layout.entriesRel(rows, cols)} == {
+            (int(r), int(c)): layout.address((r, c)) for r, c in np.argwhere(self.spp)}
 
 
 class TestASliceThroughASparseTensor:

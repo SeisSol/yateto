@@ -55,10 +55,10 @@ class Generic(object):
     """(row, column, index) of the entries a sparse operand stores within
     rows x cols. Relative to the corner, and in the orientation the GEMM reads
     the operand in."""
-    # the entries of a layout may go beyond the end of a range
+    # the entries of a layout may go beyond both ends of a range
     for idx, entry in term.memoryLayout.entriesRel(*((cols, rows) if trans else (rows, cols))):
       i, j = entry[::-1] if trans else entry
-      if i < rows.size() and j < cols.size():
+      if 0 <= i < rows.size() and 0 <= j < cols.size():
         yield i, j, idx
 
   def _generateSparseSparse(self, cpp, alpha):

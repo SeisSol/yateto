@@ -520,12 +520,13 @@ class ScalarExpression:
         types.append(operand.getDatatype(arch))
     return promote(types) if types else arch.datatype
 
-  def ccode(self, arch):
+  def ccode(self, arch, name=lambda scalar: scalar.name()):
+    """The expression in C++. ``name`` spells the scalars it reads."""
     def spell(operand):
       if isinstance(operand, ScalarExpression):
-        return operand.ccode(arch)
+        return operand.ccode(arch, name)
       if isinstance(operand, Tensor):
-        return operand.name()
+        return name(operand)
       return self.datatype(arch).literal(operand)
     return self.optype.callstr(*[spell(operand) for operand in self.operands])
 

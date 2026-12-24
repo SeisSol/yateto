@@ -14,7 +14,7 @@ import re
 
 import pytest
 
-from yateto import Generator, Tensor, simpleParameterSpace, useArchitectureIdentifiedBy
+from yateto import Generator, Scalar, Tensor, simpleParameterSpace, useArchitectureIdentifiedBy
 from yateto.gemm_configuration import GeneratorCollection
 
 DOCTEST = 'test-kernel.cpp'
@@ -50,6 +50,27 @@ class TestDoctest:
         test_case = source[source.index('TEST_CASE("yateto kernels for \\"yateto\\"")'):]
         assert re.findall(r'SUBCASE\("(\w+)"\) \{ yateto::unit_test::(\w+)\(\); \}', test_case) == \
             [('product', 'product'), ('_scaled_0', '_scaled_0'), ('_scaled_1', '_scaled_1')]
+
+
+class TestScalars:
+    def test_an_expression_reads_the_members_of_a_family(self, tmp_path):
+        """A kernel holds the members of a family of scalars in one member, which it indexes; its
+        test holds each of them in a variable."""
+        g = Generator(useArchitectureIdentifiedBy('dhsw'))
+        A = Tensor('A', (4, 4))
+        B = Tensor('B', (4, 4))
+        weight = [Scalar(f'weight({i})') for i in range(3)]
+        g.add('scaled', B['ij'] <= (weight[1] * weight[2]) * A['ij'])
+        g.generate(str(tmp_path), gemm_cfg=GeneratorCollection([]))
+
+        def expression(file):
+            found = re.search(r'double const _s\d+ = (.*);', (tmp_path / file).read_text())
+            assert found is not None
+            return found.group(1)
+
+        kernel = expression('kernel.cpp')
+        assert 'weight(1)' in kernel and 'weight(2)' in kernel
+        assert expression(DOCTEST) == re.sub(r'weight\((\d)\)', r'weight_\1', kernel)
 
 
 class TestFrameworks:

@@ -25,28 +25,37 @@ class Sparsity:
   as well: their values lie among the ones the GEMM reads, so a tool has to
   step over them by the pattern the layout stores.
 
+  `scattered` says that the values of a column do not lie one behind the other,
+  as in a slice through a sparse tensor of a higher rank. A tool that knows the
+  pattern of an operand and counts its values does not find them.
+
   `constant` says whether the values of a sparse operand are known when the
   code is generated. A tool that builds them into its routine reads nothing of
   the operand, so neither the tiles of its pattern nor how it is stored are
   any concern of it.
   """
 
-  __slots__ = ('blockShape', 'outside', 'constant')
+  __slots__ = ('blockShape', 'outside', 'constant', 'scattered')
 
-  def __init__(self, blockShape=None, outside=False, constant=False):
+  def __init__(self, blockShape=None, outside=False, constant=False, scattered=False):
     self.blockShape = blockShape
     self.outside = outside
     self.constant = constant
+    self.scattered = scattered
 
   @classmethod
   def of(cls, memoryLayout, rows=None, cols=None, constant=False):
     """The sparsity of an operand stored in `memoryLayout`; given the rows and
     columns of it a GEMM multiplies, also whether it stores entries outside
-    them (see `outside`), and whether its values are known (see `constant`)."""
+    them (see `outside`) or their values apart (see `scattered`), and whether
+    its values are known (see `constant`)."""
     if not memoryLayout.isSparse():
       return cls(None)
-    outside = rows is not None and cols is not None and memoryLayout.storesOutside(rows, cols)
-    return cls(tuple(memoryLayout.sparsityBlockShape()), outside, bool(constant))
+    window = rows is not None and cols is not None
+    return cls(tuple(memoryLayout.sparsityBlockShape()),
+               outside=window and memoryLayout.storesOutside(rows, cols),
+               constant=bool(constant),
+               scattered=window and memoryLayout.countedEntries(rows, cols) is None)
 
   @property
   def dense(self):
@@ -65,16 +74,18 @@ class Sparsity:
   def __repr__(self):
     if self.dense:
       return 'Sparsity(dense)'
-    return 'Sparsity{}{}{}'.format(self.blockShape,
-                                   ', entries outside' if self.outside else '',
-                                   ', constant' if self.constant else '')
+    return 'Sparsity{}{}{}{}'.format(self.blockShape,
+                                     ', entries outside' if self.outside else '',
+                                     ', constant' if self.constant else '',
+                                     ', scattered' if self.scattered else '')
 
   def __eq__(self, other):
     return isinstance(other, Sparsity) and self.blockShape == other.blockShape \
-      and self.outside == other.outside and self.constant == other.constant
+      and self.outside == other.outside and self.constant == other.constant \
+      and self.scattered == other.scattered
 
   def __hash__(self):
-    return hash((self.blockShape, self.outside, self.constant))
+    return hash((self.blockShape, self.outside, self.constant, self.scattered))
 
 DENSE = Sparsity(None)
 
@@ -327,7 +338,7 @@ class LIBXSMM(CodeGenerator):
     # The generator takes the pattern of a sparse operand as all of it, within
     # the rows of the GEMM: it rejects entries outside them, and could not
     # step over their values either.
-    if sparseA.outside or sparseB.outside:
+    if sparseA.outside or sparseB.outside or sparseA.scattered or sparseB.scattered:
       return False
     if _refusedUnderRule(self._arch, alignedA, alignedC):
       return False
@@ -380,6 +391,9 @@ class PSpaMM(CodeGenerator):
     width = self._arch.cpuAlignment() if hasattr(self._arch, 'cpuAlignment') else self._arch
     vectorTile = (width.alignedReals, 1)
     if not baked and not sparseA.respects(vectorTile):
+      return False
+    # it finds the values of a sparse operand that it reads by counting
+    if sparseB.scattered or (sparseA.scattered and not baked):
       return False
     alignment = (not sparseA.dense) and (alignedA or baked) \
              or sparseA.dense and (noAlign or alignedA)

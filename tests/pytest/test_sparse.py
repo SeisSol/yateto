@@ -377,10 +377,10 @@ class TestSparsityExample:
         mod = _load_sparsity()
         g = Generator(arch)
         mod.add(g)
-        # The script is meant to ship 15 kernels.  If the count
+        # The script is meant to ship 27 kernels.  If the count
         # changes it's a deliberate edit and this number should be
         # updated to match.
-        assert len(g.kernels()) == 15
+        assert len(g.kernels()) == 27
 
     def test_every_kernel_prepares(self, arch):
         from yateto import Generator

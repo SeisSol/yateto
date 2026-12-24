@@ -94,11 +94,14 @@ class GemmGen(object):
       offset2 = offset2[::-1]
     return term.memoryLayout.subtensorOffset(topLeftEntry=offset2)
 
-  def _pointer(self, term, offset2, transpose):
-    o = self._offset(term, offset2, transpose)
-    if o > 0:
-      return '{} + {}'.format(term.name, o)
+  @staticmethod
+  def _at(term, position):
+    if position > 0:
+      return '{} + {}'.format(term.name, position)
     return term.name
+
+  def _pointer(self, term, offset2, transpose):
+    return self._at(term, self._offset(term, offset2, transpose))
 
   def generate(self, cpp, routineCache):
     d = self._descr
@@ -107,8 +110,8 @@ class GemmGen(object):
     ldB = 0 if d.isBCsc else d.rightTerm.memoryLayout.stridei(1)
     ldC = d.result.memoryLayout.stridei(1)
 
-    assert (d.transA and (k,m) in d.leftTerm.memoryLayout) or (not d.transA and (m,k) in d.leftTerm.memoryLayout)
-    assert (d.transB and (n,k) in d.rightTerm.memoryLayout) or (not d.transB and (k,n) in d.rightTerm.memoryLayout)
+    assert d.isACsc or (d.transA and (k,m) in d.leftTerm.memoryLayout) or (not d.transA and (m,k) in d.leftTerm.memoryLayout)
+    assert d.isBCsc or (d.transB and (n,k) in d.rightTerm.memoryLayout) or (not d.transB and (k,n) in d.rightTerm.memoryLayout)
     assert (m,n) in d.result.memoryLayout
 
     sppA = None
@@ -273,19 +276,34 @@ class GemmGen(object):
         'datatypeC': d.result.datatype,
       }
 
+      # A routine finds the values of a sparse operand by counting them, column by
+      # column, from the first one of the window on -- but for an A whose values
+      # it has built in, of which it reads nothing.
       valuesA = None
       baked = self._bakedA(d, m, k, sppA)
       if baked is not None:
         sppA, valuesA = baked
+        pointerA = d.leftTerm.name
+      elif sppA is not None:
+        firstA, sppA = d.leftTerm.memoryLayout.countedEntries(m, k)
+        pointerA = self._at(d.leftTerm, firstA)
+      else:
+        pointerA = self._pointer(d.leftTerm, (m.start, k.start), d.transA)
+      if sppB is not None:
+        firstB, sppB = d.rightTerm.memoryLayout.countedEntries(k, n)
+        pointerB = self._at(d.rightTerm, firstB)
+      else:
+        pointerB = self._pointer(d.rightTerm, (k.start, n.start), d.transB)
+      pointerC = self._pointer(d.result, (m.start, n.start), False)
 
       routineName = self.describe(gemm, sppA, sppB, valuesA).routineName()
 
       if self._mode == 'pspamm':
         cpp( '{}({}, {}, {}, {}, {}, {});'.format(
           routineName,
-          self._pointer(d.leftTerm, (m.start, k.start), d.transA),
-          self._pointer(d.rightTerm, (k.start, n.start), d.transB),
-          self._pointer(d.result, (m.start, n.start), False),
+          pointerA,
+          pointerB,
+          pointerC,
           str(d.alpha),
           str(d.beta),
           d.prefetchName if d.prefetchName is not None else 'nullptr'
@@ -293,17 +311,17 @@ class GemmGen(object):
       elif gemm['prefetch'] != 'nopf' or self._gemm_cfg.is_internal():
         cpp( '{}({}, {}, {}, nullptr, {}, nullptr);'.format(
           routineName,
-          self._pointer(d.leftTerm, (m.start, k.start), d.transA),
-          self._pointer(d.rightTerm, (k.start, n.start), d.transB),
-          self._pointer(d.result, (m.start, n.start), False),
+          pointerA,
+          pointerB,
+          pointerC,
           d.prefetchName if d.prefetchName is not None else 'nullptr'
         ))
       else:
         cpp( '{}({}, {}, {});'.format(
           routineName,
-          self._pointer(d.leftTerm, (m.start, k.start), d.transA),
-          self._pointer(d.rightTerm, (k.start, n.start), d.transB),
-          self._pointer(d.result, (m.start, n.start), False)
+          pointerA,
+          pointerB,
+          pointerC
         ))
 
       if self._gemm_cfg.is_internal():
@@ -607,8 +625,13 @@ Stderr: {result.stderr}""")
         if self._spp is not None:
           os.remove(self._temp.name)
 
-    with SparsityWrapper((self._gemmDescr['M'], self._gemmDescr['K']), self._sppA, self._valuesA) as afile:
-      with SparsityWrapper((self._sppBRows if self._mode=='pspamm' else self._gemmDescr['K'], self._gemmDescr['N']), self._sppB) as bfile:
+    def rows(least, spp):
+      # a pattern may have entries below the rows of the GEMM: values between
+      # those that the routine reads
+      return max([least] + [row + 1 for row, _ in spp or []])
+
+    with SparsityWrapper((rows(self._gemmDescr['M'], self._sppA), self._gemmDescr['K']), self._sppA, self._valuesA) as afile:
+      with SparsityWrapper((rows(self._sppBRows if self._mode=='pspamm' else self._gemmDescr['K'], self._sppB), self._gemmDescr['N']), self._sppB) as bfile:
         if self._mode == 'libxsmm':
           assert afile is None or bfile is None
           if afile is not None:

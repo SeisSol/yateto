@@ -70,3 +70,26 @@ def add(g):
   P2 = Tensor('P2', (K, N))
   _(P2['kj'] <= P['ki'] * R['kij'])
   _(P2['kj'] <= P2['kj'] + 2.0 * P['ki'] * R['kij'])
+
+  # a part of the rows of a sparse operand, whose layout stores all of them:
+  # values of the others lie before, between and behind those the product reads
+  S = 8
+  def rows(start, stop):
+    pattern = np.zeros((S, K))
+    pattern[:, start:stop] = 1
+    return pattern
+  L = Tensor('L', (K, K), spp=checkerboard((K, K)), memoryLayoutClass=PatternMemoryLayout)
+  corner = np.zeros((K, K))
+  corner[6, 0] = corner[3, 1] = corner[7, 1] = corner[2, 4] = corner[4, 4] = corner[0, 5] = 1
+  L2 = Tensor('L2', (K, K), spp=corner, memoryLayoutClass=PatternMemoryLayout)
+  W = Tensor('W', (S, K), alignStride=True)
+  for i, (start, stop) in enumerate([(0, K), (0, 3), (2, 6), (3, 4), (5, K)]):
+    V = Tensor(f'V{i}', (S, K), spp=rows(start, stop), alignStride=True)
+    _(W['sj'] <= V['sk'] * L['kj'])
+    _(W['sj'] <= W['sj'] + V['sk'] * L2['kj'])
+
+  # and the matrix of one point out of those of all points, whose values lie apart
+  X = Tensor('X', (S, K, N), alignStride=True)
+  X2 = Tensor('X2', (S, K, N), alignStride=True)
+  _(X2['skj'] <= X['ski'] * R['kij'])
+  _(X2['skj'] <= X2['skj'] + 2.0 * X['ski'] * R['kij'])

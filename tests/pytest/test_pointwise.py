@@ -3,7 +3,8 @@ over the points.
 
 What is pinned here is when that happens, what the loops look like -- one per
 entry of the product, however many points there are -- and, compiled, that
-they give what the plain loops of the generated unit tests give.
+they give what the plain loops of the generated unit tests give; so do the
+GEMMs of the products where the points differ too much for such loops.
 """
 from __future__ import annotations
 
@@ -163,16 +164,47 @@ def everything():
     return kernels
 
 
+def differing():
+    """Patterns that differ from point to point: a GEMM for each of them, which
+    has to leave alone what the others wrote, and nothing uninitialized."""
+    kernels = {}
+    S, O = Tensor('S', (16,)), Tensor('O', (16, 9))
+    # points where nothing is left to multiply, in the pattern of one operand
+    # or because those of the two do not meet
+    one, other = np.ones((16, 5), dtype=bool), np.ones((16, 5), dtype=bool)
+    one[3], one[7, 2:], other[7, :2] = False, False, False
+    A, B = rotation(16, 'A', one), rotation(16, 'B', other)
+    kernels['points'] = S['k'] <= A['kr'] * B['kr']
+    kernels['pointsAdd'] = S['k'] <= S['k'] + A['kr'] * B['kr']
+    # another block at every second point, so that the entries of the result differ
+    spp = blocks(16)
+    spp[::2, 6:, :] = spp[1::2, :6, :] = False
+    X, T = Tensor('X', (16, 9)), rotation(16, spp=spp)
+    kernels['blocks'] = O['kp'] <= X['kq'] * T['kqp']
+    kernels['blocksAdd'] = O['kp'] <= O['kp'] + X['kq'] * T['kqp']
+    # the first of the products that are summed has fewer entries than the next
+    spp = np.ones((16, 3, 2, 4), dtype=bool)
+    spp[:, 0, :, 1:] = spp[4, :, :, 2:] = spp[9, 0] = False
+    C, D = rotation(16, 'C', np.ones((16, 2, 3), dtype=bool)), rotation(16, 'D', spp)
+    kernels['sums'] = Tensor('W', (16, 4))['kc'] <= C['kba'] * D['kabc']
+    # no point where anything is left
+    E, F = rotation(16, 'E', one & (np.arange(5) < 2)), rotation(16, 'F', other & (np.arange(5) > 2))
+    kernels['nothing'] = S['k'] <= E['kr'] * F['kr']
+    return kernels
+
+
 @pytest.mark.skipif(shutil.which('c++') is None, reason='needs a C++ compiler')
 @pytest.mark.parametrize('arch', ['dhsw', 'sskx'])
-def test_the_loops_give_what_the_plain_ones_give(tmp_path, arch):
-    kernels = everything()
+@pytest.mark.parametrize('which', [everything, differing])
+def test_the_kernels_give_what_the_plain_loops_give(tmp_path, which, arch):
+    useArchitectureIdentifiedBy(arch)
+    kernels = which()
     out = tmp_path / 'gen'
     (out / 'cxxtest').mkdir(parents=True)
     code = generate(out, kernels, arch)
     (out / 'cxxtest' / 'TestSuite.h').write_text(STUB)
     for name in kernels:
-        assert '_sum' in body(code, name), name
+        assert ('_sum' in body(code, name)) == (which is everything), name
     tests = re.findall(r'void (test\w+)\(\)', (out / 'KernelTest.t.h').read_text())
     assert len(tests) == len(kernels)
     calls = '\n'.join(f'  suite.{test}();' for test in tests)

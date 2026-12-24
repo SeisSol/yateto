@@ -398,3 +398,54 @@ class TestSparsityExample:
             else:
                 kernel.prepareUntilUnitTest()
             assert kernel.cfg is not None
+
+
+@pytest.mark.usefixtures('arch')
+class TestAProductOfTwoSparseOperands:
+    """Its range may be smaller than what the operands store: where a later
+    factor reads only some of its rows or columns, the temporary for it holds
+    no others, and none of the statements may address them."""
+
+    def _statements(self, tmp_path, kernel):
+        from yateto import Generator, useArchitectureIdentifiedBy
+        from yateto.gemm_configuration import GeneratorCollection
+
+        generator = Generator(useArchitectureIdentifiedBy('dhsw'))
+        generator.add('product', kernel)
+        generator.generate(str(tmp_path), gemm_cfg=GeneratorCollection([]))
+        code = (tmp_path / 'kernel.cpp').read_text()
+        size, = re.findall(r'int8_t _buffer0\[(\d+)\]', code)
+        statements = re.findall(r'_tmp0\[0 \+ 1\*(\d+) \+ (\d+)\*(\d+)\] \+=', code)
+        return int(size), [(int(row), int(column), int(row) + int(stride) * int(column)) for row, stride, column in statements]
+
+    @staticmethod
+    def _operands(*shapes):
+        from yateto import Tensor
+        from yateto.memory import CSCMemoryLayout
+
+        return [Tensor(name, shape, spp=np.ones(shape, dtype=bool), memoryLayoutClass=CSCMemoryLayout)
+                for name, shape in zip('AB', shapes)]
+
+    def test_columns_that_nothing_reads(self, tmp_path):
+        from yateto import Tensor
+
+        A, B = self._operands((2, 5), (6, 5))
+        spp = np.ones((6, 7), dtype=bool)
+        spp[4:] = False
+        kernel = Tensor('O', (2, 7))['mn'] <= A['mk'] * B['lk'] * Tensor('C', (6, 7), spp=spp)['ln']
+        size, statements = self._statements(tmp_path, kernel)
+        assert {column for _, column, _ in statements} == set(range(4))
+        assert len(statements) == 2 * 5 * 4
+        assert 8 * (max(address for *_, address in statements) + 1) <= size
+
+    def test_rows_that_nothing_reads(self, tmp_path):
+        from yateto import Tensor
+
+        A, B = self._operands((6, 5), (5, 2))
+        spp = np.ones((7, 6), dtype=bool)
+        spp[:, 4:] = False
+        kernel = Tensor('O', (7, 2))['mn'] <= Tensor('C', (7, 6), spp=spp)['ml'] * (A['lk'] * B['kn'])
+        size, statements = self._statements(tmp_path, kernel)
+        assert {row for row, *_ in statements} == set(range(4))
+        assert len(statements) == 4 * 5 * 2
+        assert 8 * (max(address for *_, address in statements) + 1) <= size

@@ -1,6 +1,9 @@
-from ...ast.indices import Indices
+from itertools import product
+
+from ...ast.indices import Indices, Range
 from ..common import *
 from .. import gemm
+from ... import aspp
 from ...memory import DenseMemoryLayout
 
 class Generic(object):
@@ -53,8 +56,35 @@ class Generic(object):
       return  {next(iter(I)): fusedRange}
     return term.memoryLayout.defuse(fusedRange, term.indices, I)
 
-  def _generateSingle(self, cpp, routineCache, gemm_cfg, fixed = {}):
+  def _names(self):
+    """What the two operands, the result and the prefetch are called within
+    the loops over the outer indices, and within those over the inner ones."""
     d = self._descr
+    outer = (d.leftTerm.name, d.rightTerm.name, d.result.name, d.prefetchName)
+    if len(d.outerLoopIndices) > 0:
+      outer = ('_A', '_B', '_C', '_Cprefetch' if d.prefetchName is not None else None)
+    inner = outer
+    if len(d.innerLoopIndices) > 0:
+      inner = ('_Ain', '_Bin', '_Cin', '_Cprefetchin' if d.prefetchName is not None else None)
+    return outer, inner
+
+  def _meeting(self, A, B, C):
+    """The entries of two operands that meet in an entry of the result. The
+    patterns hold what any product of the tensors needs, and the operands of
+    one with unrolled indices are only a part of the tensors."""
+    d = self._descr
+    a, b, c = A.as_ndarray() != 0, B.as_ndarray() != 0, C.as_ndarray() != 0
+    a, b = (a.T if d.transA else a), (b.T if d.transB else b)
+    a = a & c.any(axis=1)[:, None] & b.any(axis=1)[None, :]
+    b = b & c.any(axis=0)[None, :] & a.any(axis=0)[:, None]
+    return aspp.general(a.T if d.transA else a), aspp.general(b.T if d.transB else b)
+
+  def _describe(self, fixed):
+    """The GEMM where the unrolled indices have the values `fixed`, None where
+    the operands leave nothing to multiply; and the box of the result that it
+    assigns, None where it assigns nothing."""
+    d = self._descr
+    _, (innerAname, innerBname, innerCname, innerPrefetchName) = self._names()
 
     A = d.leftTerm.indices - d.loopIndices
     B = d.rightTerm.indices - d.loopIndices
@@ -63,23 +93,6 @@ class Generic(object):
     In = set(B) & set(C)
     Ik = set(A) & set(B)
 
-    hasOuterLoops = len(d.outerLoopIndices) > 0
-
-    if hasOuterLoops and self._target == 'gpu':
-      raise RuntimeError("Loop over GEMM with the outer loop hasn't been implemented yet "
-                         "for the GPU-like architectures")
-
-    outerAname = '_A' if hasOuterLoops else d.leftTerm.name
-    outerBname = '_B' if hasOuterLoops else d.rightTerm.name
-    outerCname = '_C' if hasOuterLoops else d.result.name
-    outerPrefetchName = '_Cprefetch' if hasOuterLoops and d.prefetchName is not None else d.prefetchName
-
-    hasInnerLoops = len(d.innerLoopIndices) > 0
-    innerAname = '_Ain' if hasInnerLoops else outerAname
-    innerBname = '_Bin' if hasInnerLoops else outerBname
-    innerCname = '_Cin' if hasInnerLoops else outerCname
-    innerPrefetchName = '_Cprefetchin' if hasInnerLoops and outerPrefetchName is not None else outerPrefetchName
-
     AmemLayout = self._memLayout(d.leftTerm, Im, Ik, fixed)
     BmemLayout = self._memLayout(d.rightTerm, Ik, In, fixed)
     CmemLayout = self._memLayout(d.result, Im, In, fixed, isResult=True)
@@ -87,6 +100,9 @@ class Generic(object):
     Aeqspp = self._reduce(d.leftTerm, A, AmemLayout, fixed)
     Beqspp = self._reduce(d.rightTerm, B, BmemLayout, fixed)
     Ceqspp = self._reduce(d.result, C, CmemLayout, fixed)
+
+    if fixed:
+      Aeqspp, Beqspp = self._meeting(Aeqspp, Beqspp, Ceqspp)
 
     immediate = lambda term: immediateByAddress(term) if isImmediate(term) else None
     # The values of an operand that the GEMM takes as the tensor is laid out,
@@ -108,14 +124,46 @@ class Generic(object):
       prefetchName = innerPrefetchName
     )
 
-    if not d.add:
-      lr = dict()
-      m, n, k = gemmDescr.mnk()
-      lr.update(d.loopRanges)
-      lr.update( self._defuse(m, d.leftTerm, Im) )
-      lr.update( self._defuse(n, d.rightTerm, In) )
-      writeBB = boundingBoxFromLoopRanges(d.result.indices, lr)
-      initializeWithZero(cpp, d.result, writeBB)
+    if any(extent.size() <= 0 for extent in gemmDescr.logicalMnk()):
+      return None, None
+    if d.add or any(index in d.innerLoopIndices and value not in list(d.assignLoopRanges[index])
+                    for index, value in fixed.items()):
+      return gemmDescr, None
+
+    lr = dict()
+    m, n, k = gemmDescr.mnk()
+    lr.update(d.loopRanges)
+    lr.update( self._defuse(m, d.leftTerm, Im) )
+    lr.update( self._defuse(n, d.rightTerm, In) )
+    lr.update({index: Range(value, value + 1) for index, value in fixed.items()})
+    return gemmDescr, boundingBoxFromLoopRanges(d.result.indices, lr)
+
+  def _initialize(self, cpp, boxes):
+    """Zero what the statement assigns, but for the boxes its products do.
+
+    Unrolled, a product with the values of one point has a box of its own:
+    the patterns of the operands can differ from point to point, up to one
+    where nothing is left of the product and that no GEMM writes.
+    """
+    result = self._descr.result
+    if len(boxes) < 2:
+      initializeWithZero(cpp, result, boxes[0] if boxes else None)
+      return
+    rest = set.intersection(*[set(result.memoryLayout.notWrittenAddresses(box)) for box in boxes])
+    for region in splitByDistance(sorted(rest)) if rest else []:
+      cpp.memset(f'{result.name} + {min(region)}', max(region) - min(region) + 1, result.datatype.ctype())
+
+  def _generateSingle(self, cpp, routineCache, gemm_cfg, fixed, gemmDescr):
+    d = self._descr
+
+    hasOuterLoops = len(d.outerLoopIndices) > 0
+    hasInnerLoops = len(d.innerLoopIndices) > 0
+    (outerAname, outerBname, outerCname, outerPrefetchName), \
+      (innerAname, innerBname, innerCname, innerPrefetchName) = self._names()
+
+    if hasOuterLoops and self._target == 'gpu':
+      raise RuntimeError("Loop over GEMM with the outer loop hasn't been implemented yet "
+                         "for the GPU-like architectures")
 
     class LoGBody(object):
       def __call__(s):
@@ -155,24 +203,6 @@ class Generic(object):
 
     return forLoops(cpp, d.outerLoopIndices, d.loopRanges, InnerLoopBody(), pragmaSimd=False, fixed=fixed)
 
-  def _generateUnroll(self, cpp, routineCache, gemm_cfg, fixed, unroll):
-    d = self._descr
-
-    if len(unroll) == 0:
-      return self._generateSingle(cpp, routineCache, gemm_cfg, fixed)
-
-    unrollNow = unroll[0]
-
-    rngNow = d.loopRanges[unrollNow]
-
-    result = 0
-    for i in range(rngNow.start, rngNow.stop):
-      fixedNow = dict(fixed)
-      fixedNow[unrollNow] = i
-      result += self._generateUnroll(cpp, routineCache, gemm_cfg, fixedNow, unroll[1:])
-
-    return result
-
   def generate(self, cpp, routineCache, gemm_cfg):
     d = self._descr
 
@@ -190,4 +220,10 @@ class Generic(object):
     #       enumerates in an order PYTHONHASHSEED varies between runs.
     toBeUnrolled = [index for index in d.loopRanges if index in unrollNeeded]
 
-    return self._generateUnroll(cpp, routineCache, gemm_cfg, {}, toBeUnrolled)
+    values = [range(d.loopRanges[index].start, d.loopRanges[index].stop) for index in toBeUnrolled]
+    unrolled = [dict(zip(toBeUnrolled, at)) for at in product(*values)]
+    gemms = [self._describe(fixed) for fixed in unrolled]
+    if not d.add:
+      self._initialize(cpp, [box for _, box in gemms if box is not None])
+    return sum(self._generateSingle(cpp, routineCache, gemm_cfg, fixed, gemmDescr)
+               for fixed, (gemmDescr, _) in zip(unrolled, gemms) if gemmDescr is not None)

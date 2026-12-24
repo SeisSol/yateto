@@ -51,7 +51,15 @@ class TestTwoDenseOperands:
         body, = loops(code)
         assert code.count('#pragma omp simd') == 1
         assert len(body) == 9 * 7 + 9
-        assert body[-9:] == [f'C[0 + 1*m + 10*{n}] = _sum{n};' for n in range(9)]
+        assert body[-9:] == [f'_result[0 + 1*m + 10*{n}] = _sum{n};' for n in range(9)]
+
+    @pytest.mark.parametrize('m, n, k', [(10, 9, 7), (10, 19, 20)])
+    def test_the_loops_read_no_address_from_the_kernel(self, tmp_path, m, n, k):
+        code = generate(tmp_path, product(m, n, k))
+        for local, name in (('double const* const _left', 'A'), ('double const* const _right', 'B'),
+                            ('double* const _result', 'C')):
+            assert f'{local} = {name};' in code
+        assert not re.search(r'\b[ABC]\[', code)
 
     @pytest.mark.parametrize('m, n, k', [(21, 9, 56), (21, 25, 9), (6, 23, 35), (10, 1, 17), (3, 11, 1)])
     def test_a_loop_has_a_limited_size(self, tmp_path, m, n, k):

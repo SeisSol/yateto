@@ -33,20 +33,21 @@ class Generic(object):
 			idx = idx
     )
 
-  def _accessFun(self, term, offset2, sparse, transpose):
+  def _accessFun(self, term, offset2, sparse, transpose, name=None):
+    name = name or term.name
     if transpose:
       offset2 = offset2[::-1]
     offset = term.memoryLayout.subtensorOffset(offset2)
     if sparse:
       def access(idx):
-        return self._sparseAccess(term.name, offset, idx)
+        return self._sparseAccess(name, offset, idx)
       return access
 
     stride = term.memoryLayout.stride()
     if transpose:
       stride = stride[::-1]
     def access(i, j):
-      return self._denseAccess(term.name, offset, stride, i, j)
+      return self._denseAccess(name, offset, stride, i, j)
     return access
 
   @staticmethod
@@ -212,13 +213,27 @@ class Generic(object):
     several can be added to side by side, and read the left operand once for
     all of them. Only a few columns of that operand are taken in one loop, so
     that the statements of a large product do not grow with its size.
+
+    The addresses of the operands are members of the kernel object, which a
+    store through one of them does not change. But a compiler looks at some of
+    the statements of a loop only to find that out: with a hundred products in
+    it, Clang reads the address of the result again for each row, and then
+    takes one row at a time. So the loops use addresses in locals.
     """
     d = self._descr
     m, n, k = d.mnk()
 
-    Aaccess = self._accessFun(d.leftTerm, (m.start, k.start), False, d.transA)
-    Baccess = self._accessFun(d.rightTerm, (k.start, n.start), False, d.transB)
-    Caccess = self._accessFun(d.result, (m.start, n.start), False, False)
+    with cpp.AnonymousScope():
+      for name, term, const in (('_left', d.leftTerm, ' const'), ('_right', d.rightTerm, ' const'),
+                                ('_result', d.result, '')):
+        cpp(f'{term.datatype.ctype()}{const}* const {name} = {term.name};')
+      Aaccess = self._accessFun(d.leftTerm, (m.start, k.start), False, d.transA, '_left')
+      Baccess = self._accessFun(d.rightTerm, (k.start, n.start), False, d.transB, '_right')
+      Caccess = self._accessFun(d.result, (m.start, n.start), False, False, '_result')
+      return self._denseLoops(cpp, m, n, k, Aaccess, Baccess, Caccess, alpha)
+
+  def _denseLoops(self, cpp, m, n, k, Aaccess, Baccess, Caccess, alpha):
+    d = self._descr
     simd = self._neighbors(d.leftTerm, d.transA) and self._neighbors(d.result)
 
     flops = 0

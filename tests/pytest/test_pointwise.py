@@ -105,8 +105,9 @@ class TestLoops:
     def test_the_values_at_the_points_have_the_points_first(self, tmp_path):
         """so that the GEMM before takes them together as well"""
         code = body(generate(tmp_path, self.kernels(16)), 'rotate')
-        assert 'double _sum1 = V[0 + 1*m + 16*0] * I[0 + 1*0 + 10*1];' in code
-        assert '_tmp0[0 + 1*m + 16*1] = _sum1;' in code
+        assert 'double* const _result = _tmp0;' in code
+        assert 'double _sum1 = _left[0 + 1*m + 16*0] * _right[0 + 1*0 + 10*1];' in code
+        assert '_result[0 + 1*m + 16*1] = _sum1;' in code
 
     def test_a_pattern_that_differs_between_the_points_stays_as_it_was(self, tmp_path):
         spp = blocks(16)

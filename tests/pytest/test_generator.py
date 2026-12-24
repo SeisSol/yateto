@@ -366,7 +366,7 @@ class TestGroupedTemporaries:
             assert 'double* T_1;' in files[name], name
             assert 'T(0)' not in files[name] and 'T(1)' not in files[name], name
         # a group handed to the kernel keeps its accessor
-        assert 'M(0)[' in files['kernel.cpp']
+        assert '= M(0);' in files['kernel.cpp']
 
     def test_in_a_family_too(self, tmp_path):
         A, C, M, T = self.tensors()

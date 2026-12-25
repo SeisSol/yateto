@@ -130,9 +130,10 @@ class GemmGen(object):
       # count the flops by splitting into outer products (i.e. partition by k)
       # for each outer product, we need to compute all-by-all nonzero entries for m and n
       # in essence: flops = 2 * sum(1 for ae in sppA for be in sppB if ae[1] == be[0]); then simplify this calculation
+      # (a column layout lists the entries of B in other rows than those of k as well)
 
-      mcount = np.bincount([kk for _,kk in sppA], minlength=k.size())
-      ncount = np.bincount([kk for kk,_ in sppB], minlength=k.size())
+      mcount = np.bincount(np.array([kk for _,kk in sppA], dtype=int), minlength=k.size())
+      ncount = np.bincount(np.array([kk for kk,_ in sppB if 0 <= kk < k.size()], dtype=int), minlength=k.size())
       flops = 2 * int(np.dot(ncount, mcount))
     elif d.isACsc:
       flops = 2 * n.size() * len(sppA)

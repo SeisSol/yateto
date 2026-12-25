@@ -473,6 +473,7 @@ class ExecuteGemmGen(RoutineGenerator):
     self._cmd = gemm_cfg.cmd
     self._blockSize = gemm_cfg.blockSize(gemmDescr['M'], gemmDescr['N'], gemmDescr['K']) if hasattr(gemm_cfg, 'blockSize') else dict()
     self._masked = gemm_cfg.masked(valuesA is not None, sppB is not None, gemmDescr['datatypeC']) if hasattr(gemm_cfg, 'masked') else ()
+    self._tiled = gemm_cfg.tiled(valuesA is not None, sppB is not None) if hasattr(gemm_cfg, 'tiled') else False
 
   def __eq__(self, other):
     return self._arch == other._arch and \
@@ -650,6 +651,8 @@ Stderr: {result.stderr}""")
             argList.extend(['--amtx_filename', afile])
             if self._valuesA is not None:
               argList.append('--abake')
+              if self._tiled:
+                argList.extend(['--aformat', 'blocked'])
           if bfile is not None:
             # actually bmtx_filename
             # take mtx_filename (alias) instead for backwards compatibility

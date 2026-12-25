@@ -22,7 +22,7 @@ from yateto.arch import HostArchDefinition, deriveArchitecture, fixArchitectureG
 from yateto.codegen.gemm import gemmgen
 from yateto.codegen.gemm.descriptor import GemmDescriptor
 from yateto.gemm_configuration import DENSE, GeneratorCollection, PSpaMM, Sparsity
-from yateto.memory import CSCMemoryLayout
+from yateto.memory import CSCMemoryLayout, DenseMemoryLayout
 from yateto.type import Datatype
 
 
@@ -162,12 +162,12 @@ def bakingPspamm():
         pytest.skip('needs a PSpaMM that builds the values of A in')
 
 
-def generate(directory, tensors, alignment=32):
+def generate(directory, tensors, alignment=32, patternB=None):
     """C = A B for each A given, with PSpaMM as the only tool, for AVX2."""
     arch = deriveArchitecture(HostArchDefinition('hsw', 'F64', alignment, False), None)
     fixArchitectureGlobal(arch)
     g = Generator(arch)
-    B = Tensor('B', (8, 4))
+    B = Tensor('B', (8, 4), patternB, memoryLayoutClass=DenseMemoryLayout if patternB is None else CSCMemoryLayout)
     C = Tensor('C', (tensors[0].shape()[0], 4), alignStride=True)
     for index, A in enumerate(tensors):
         g.add(f'k{index}', C['ij'] <= A['ik'] * B['kj'])
@@ -202,9 +202,14 @@ def run(directory, out):
     return np.array([float(x) for x in ran.stdout.split()])
 
 
-def expected(values):
-    """The product with the B of `run`."""
-    return values @ (0.25 * (np.arange(32) % 5) - 0.5).reshape(4, 8).T
+def expected(values, patternB=None):
+    """The product with the B of `run`; a sparse one reads its entries from the start of that memory."""
+    memory = 0.25 * (np.arange(32) % 5) - 0.5
+    if patternB is None:
+        return values @ memory.reshape(4, 8).T
+    B = np.zeros((8, 4))
+    B.T[patternB.T] = memory[:np.count_nonzero(patternB)]
+    return values @ B
 
 
 def runsAVX2():
@@ -250,6 +255,19 @@ class TestTheRoutine:
         C = run(tmp_path, out)[:4 * ldc].reshape(4, ldc).T[:rows]
 
         assert np.allclose(C, expected(values), rtol=0, atol=1e-14)
+
+    @pytest.mark.skipif(shutil.which('c++') is None or not runsAVX2(), reason='needs a C++ compiler and AVX2')
+    def test_takes_a_sparse_B_as_well(self, tmp_path):
+        """The values of A are built in, those of B are read."""
+        bakingPspamm()
+        values = elementwise()[:4]
+        out = tmp_path / 'out'
+        code, ldc = generate(out, [csc(values)], patternB=patternOfB())
+        assert 'pspamm_absparse_' in code
+        assert 'pspamm_A_table' in code
+        C = run(tmp_path, out)[:4 * ldc].reshape(4, ldc).T[:4]
+
+        assert np.allclose(C, expected(values, patternOfB()), rtol=0, atol=1e-14)
 
     @pytest.mark.skipif(shutil.which('c++') is None or not runsAVX2(), reason='needs a C++ compiler and AVX2')
     @pytest.mark.parametrize('rows', [2, 6])

@@ -380,6 +380,12 @@ class PSpaMM(CodeGenerator):
       return ()
     return tuple(self.capabilities().get('ellpack', ()))
 
+  def tiled(self, baked, sparseB):
+    """Whether PSpaMM has to be told to work through A in tiles: left to
+    itself, it may take the kernel above for an A whose values it builds in
+    (`baked`), and stops there where B is sparse as well."""
+    return baked and sparseB and 'blocked' in self.capabilities().get('aformat', ())
+
   def archSupported(self):
     supported_set = {'rvv128', 'rvv256', 'rvv512', 'rvv1024', 'rvv2048', 'rvv4096', 'thunderx2t99', 'knl', 'skx', 'a64fx', 'hsw', 'naples', 'rome', 'milan', 'bergamo', 'turin', 'neon', 'sve128', 'sve256', 'sve512', 'sve1024', 'sve2048', 'apple-m1', 'apple-m2', "apple-m3", "apple-m4", 'avx2-128', 'avx2-256', 'avx10-128', 'avx10-256', 'avx10-512', 'lsx', 'lasx'}
     return self._arch.host_name.lower() in supported_set

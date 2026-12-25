@@ -60,6 +60,7 @@ from yateto.controlflow.transformer import (
     SubstituteForward,
 )
 from yateto.controlflow.visitor import AST2ControlFlow
+from yateto.generator import Kernel
 
 
 # ---------------------------------------------------------------------------
@@ -202,18 +203,28 @@ class TestLivenessAnalysis:
         # After: every program point has a live set (possibly empty).
         assert all(pp.live is not None for pp in cfg)
 
-    def test_sentinel_has_empty_live_set(self, arch):
+    def test_only_the_results_are_live_past_the_last_action(self, arch):
         A = Tensor("A", (4, 4))
         B = Tensor("B", (4, 4))
         C = Tensor("C", (4, 4))
-        kernel = C["ij"] <= A["ik"] * B["kj"]
-        _, cfg = _lower_to_cfg(kernel, arch)
-        cfg = LivenessAnalysis().visit(cfg)
-        # Past the last action, nothing should be live - otherwise the
-        # kernel would leak.  ``_live_var_names`` works both for plain
-        # Python sets (master) and for the ``LiveSet`` wrapper
-        # (nonlinearity).
-        assert _live_var_names(cfg[-1].live) == set()
+        T = Tensor("T", (4, 4), temporary=True)
+        kernels = [T["ij"] <= A["ik"] * B["kj"], C["ij"] <= T["ij"] + A["ij"]]
+        kernel = Kernel("k", kernels)
+        kernel.prepareUntilUnitTest(arch)
+        # Whoever calls the kernel reads what it has written into C.  Neither
+        # what it only reads nor its temporaries are needed any more.
+        assert _live_var_names(kernel.cfg[-1].live) == {"C"}
+
+    def test_a_result_is_live_from_its_last_store_on(self, arch):
+        A = Tensor("A", (4, 4))
+        B = Tensor("B", (4, 4))
+        C = Tensor("C", (4, 4))
+        D = Tensor("D", (4, 4))
+        kernel = Kernel("k", [C["ij"] <= A["ij"], D["ij"] <= C["ij"] + B["ij"]])
+        kernel.prepareUntilUnitTest(arch)
+        stored = [pp.action.result.name for pp in kernel.cfg if pp.action is not None].index("C")
+        assert "C" not in _live_var_names(kernel.cfg[stored].live)
+        assert all("C" in _live_var_names(pp.live) for pp in kernel.cfg[stored + 1:])
 
     def test_inputs_are_live_at_first_use(self, arch):
         # A + B: both tensors must be live at the beginning (they are read

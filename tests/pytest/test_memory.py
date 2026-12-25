@@ -347,6 +347,15 @@ class TestAddressesIn:
         # column 1 of columns 1..3 is column 2 of the tensor
         assert inner.addressesIn() == [6, 7, 8]
 
+    def test_a_view_of_a_view_is_the_window_it_shows(self):
+        from yateto.memory import MemoryLayoutView
+
+        tensor = DenseMemoryLayout((3, 4))
+        inner = MemoryLayoutView(MemoryLayoutView(tensor, 1, 1, 4), 1, 1, 2)
+        assert inner.relranges() == ([0, 2], [3, 3])
+        assert inner == MemoryLayoutView(tensor, 1, 2, 3)
+        assert not inner == MemoryLayoutView(tensor, 1, 1, 2)
+
     def test_a_sparse_base_names_its_non_zeros(self):
         from yateto.memory import CSCMemoryLayout, MemoryLayoutView
 
@@ -355,6 +364,23 @@ class TestAddressesIn:
         base = CSCMemoryLayout.fromSpp(aspp_general(pattern))
         view = MemoryLayoutView(base, 1, 1, 3)
         assert view.addressesIn() == sorted([base.address((2, 1)), base.address((1, 2))])
+
+
+class TestSparseCompatibility:
+    def test_a_pattern_may_start_after_the_layout(self):
+        from yateto.memory import CSCMemoryLayout
+
+        pattern = np.zeros((4, 4), dtype=bool)
+        pattern[0, 0] = pattern[2, 1] = pattern[3, 2] = True
+        layout = CSCMemoryLayout.fromSpp(aspp_general(pattern))
+
+        held = pattern.copy()
+        held[0, 0] = False
+        assert layout.isCompatible(aspp_general(held))
+
+        other = held.copy()
+        other[2, 2] = True
+        assert not layout.isCompatible(aspp_general(other))
 
 
 class TestNotWrittenAddresses:

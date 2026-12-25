@@ -1,6 +1,6 @@
 from ..ast.node import Node, FusedGEMMs, LoopOverGEMM
 from .. import ops
-from ..ast.indices import Indices
+from ..ast.indices import BoundingBox, Indices, Range
 from collections import OrderedDict
 from typing import Dict, List
 
@@ -99,6 +99,15 @@ class VariableView(object):
 
   def viewed(self):
     return self.variable
+
+  def box(self):
+    """The entries of the variable that are in the window."""
+    return BoundingBox([Range(start, end) for start, end in zip(*self._memoryLayout.relranges())])
+
+  def isWhole(self):
+    """Whether there is nothing of the variable around the window."""
+    return all(start == 0 and end == extent
+               for start, end, extent in zip(*self._memoryLayout.relranges(), self.variable.memoryLayout().shape()))
 
   def variables(self):
     return {self.variable}
@@ -359,6 +368,21 @@ class Guard:
 
   __rand__ = __and__
 
+  def negation(self):
+    """The guard that holds where this one does not, or None.
+
+    The negation of a conjunction is a disjunction, which is a guard again only
+    where there is a single literal (or none).
+    """
+    if self._never:
+      return Guard.always()
+    if not self._literals:
+      return Guard.never()
+    if len(self._literals) > 1:
+      return None
+    (key, polarity), = self._literals.items()
+    return Guard({key: not polarity})
+
   def implies(self, other):
     """Whether this guard holds only where `other` does.
 
@@ -420,33 +444,51 @@ class LiveSet:
 
   Liveness is a may-analysis, so over-approximating is always safe. The lattice
   is deliberately coarse: joining two different guards yields "live
-  unconditionally". That keeps the guard language purely conjunctive -- neither
-  the join nor the kill needs a disjunction or a negation.
+  unconditionally". That keeps the guard language purely conjunctive -- the join
+  needs no disjunction, and the kill takes a negation only where that is a
+  conjunction again.
+
+  A store into a window of a variable ends the life of the values in there,
+  while those around it live on. So the variable stays live, and the window is
+  noted down until something reads the variable (which is before the store, as
+  liveness is found backwards). It is what makes `Y[w] <= Y[w] + X` a sum in
+  place.
   """
 
-  def __init__(self, data: dict):
+  def __init__(self, data: dict, overwritten: dict = None):
     self.data = {k: Guard.coerce(v) for k, v in data.items()}
+    #: per variable its windows whose values nobody needs, as (box, guard)
+    self.overwritten = overwritten or {}
 
   def __sub__(self, other):
     """Remove variables written by an action.
 
     A variable that is only written under a guard survives where the guard does
-    not hold, so it stays live; we widen it to "unconditionally live" rather
-    than tracking the complement of the guard.
+    not hold, so it stays live there: a conditional result of the kernel is one
+    of these, and where the condition holds, its old value is free all the
+    same. Where the complement of the guard is not a guard, we widen to
+    "unconditionally live".
     """
     if isinstance(other, dict):
       other = LiveSet(other)
 
     result = dict(self.data)
+    overwritten = dict(self.overwritten)
     for var, guard in other.data.items():
       if var not in result:
         continue
-      if guard.isAlways():
+      if isinstance(var, VariableView) and not var.isWhole():
+        overwritten[var.viewed()] = overwritten.get(var.viewed(), ()) + ((var.box(), guard),)
+        continue
+      elsewhere = guard.negation()
+      survives = Guard.always() if elsewhere is None else result[var] & elsewhere
+      if survives.isNever():
         del result[var]
+        overwritten.pop(var.viewed(), None)
       else:
-        result[var] = Guard.always()
+        result[var] = survives
 
-    return LiveSet(result)
+    return LiveSet(result, overwritten)
 
   def __or__(self, other):
     if isinstance(other, dict):
@@ -459,15 +501,25 @@ class LiveSet:
       elif var not in result:
         result[var] = guard
 
-    return LiveSet(result)
+    # what is overwritten for the one, the other needs
+    overwritten = {var: windows for mine, theirs in ((self, other), (other, self))
+                   for var, windows in mine.overwritten.items() if var not in theirs.data}
+    return LiveSet(result, overwritten)
 
   def __contains__(self, element):
-    """``(var, guard) in live`` asks whether var is live anywhere `guard` holds."""
+    """``(var, guard) in live`` asks whether var is live anywhere `guard` holds.
+
+    Of a window, it asks whether the values in the window are.
+    """
     if isinstance(element, tuple):
       var, guard = element
+      guard = Guard.coerce(guard)
       if var not in self.data:
         return False
-      return not (self.data[var] & Guard.coerce(guard)).isNever()
+      if isinstance(var, VariableView) and any(var.box() in box and guard.implies(under)
+                                               for box, under in self.overwritten.get(var.viewed(), ())):
+        return False
+      return not (self.data[var] & guard).isNever()
     return element in self.data
 
   def guardOf(self, var):

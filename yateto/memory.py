@@ -1038,17 +1038,27 @@ class MemoryLayoutView(MemoryLayout):
     return MemoryLayoutView(self.base.withDummyDimension(front), index, self.start, self.end)
 
   def defuse(self, fusedRange, indices, I):
-    positions = indices.positions(I)
-    if self.index in positions:
-      assert positions[-1] == self.index
-      size = fusedRange.stop - fusedRange.start
-      assert size % (self.end - self.start) == 0
-      slicesize = size // (self.end - self.start)
+    """The ranges of the indices `I` which the range of them fused stands for.
 
-      newFusedRange = Range(slicesize * self.start, slicesize * self.end)
-      return self.base.defuse(newFusedRange, indices, I)
-    else:
+    Both count from the start of the window, as the shapes and the entries of
+    a view do; and the range may end before the window does, where the pattern
+    leaves out the last entries.
+    """
+    positions = indices.positions(I)
+    if self.index not in positions:
       return self.base.defuse(fusedRange, indices, I)
+
+    assert positions[-1] == self.index
+
+    shape = self.base.shape()
+    offset = self.start
+    for p in positions[:-1]:
+      offset *= shape[p]
+
+    ranges = self.base.defuse(Range(fusedRange.start + offset, fusedRange.stop + offset), indices, I)
+    index = indices[self.index]
+    ranges[index] = Range(ranges[index].start - self.start, ranges[index].stop - self.start)
+    return ranges
 
   def stride(self):
     # pass through

@@ -1123,3 +1123,206 @@ class TestAssignmentsToWindows:
         assert first['result']['name'] == 'out' and first['result']['sliced']
         assert first['result']['bbox'] == [[0, 0], [N, 1]]
         assert first['args'][0]['bbox'] == [[1, 0], [2, 1]]
+
+
+class TestAssignmentsClearWhatTheyLeave:
+    """An assignment to an argument clears the rest of it, as the host does.
+
+    An operation runs over the box of its result's pattern, and an exporter
+    writes that box alone. The host clears the rest of the result before it
+    computes (`zeroFill`), so the description does the same: an assignment of
+    zero per box of the rest, before the operation and under its guard. A
+    product whose factor is zero in some rows is the plainest such assignment.
+    """
+
+    @staticmethod
+    def zeros(collector):
+        """The operations that assign zero."""
+        values = {t['name']: t['values'] for t in collector.tensors}
+        found = []
+        for op in collector.operations:
+            if op['type'] != 'multilinear' or len(op['args']) != 1 or op['target'] != [[]]:
+                continue
+            data = values[op['args'][0]['name']]
+            if data is not None and data['data'] == [[[], 0.0]]:
+                found.append(op)
+        return found
+
+    @staticmethod
+    def entries(box):
+        lower, upper = box
+        return {(i, j) for i in range(lower[0], upper[0]) for j in range(lower[1], upper[1])}
+
+    @staticmethod
+    def partial(name, rows=None, cols=None, shape=(N, N)):
+        """A factor that is zero but for `rows` and `cols`."""
+        spp = np.zeros(shape, dtype=bool)
+        spp[rows if rows is not None else slice(None), cols if cols is not None else slice(None)] = True
+        return Tensor(name, shape, spp=spp)
+
+    def test_a_partial_assignment_clears_the_rest_first(self, tensors):
+        t = tensors
+        P = self.partial('P', rows=slice(0, 2))
+        collector = export([t['out']['ij'] <= P['ik'] * t['B']['kj']])
+        zeros = self.zeros(collector)
+        assert len(zeros) == 1
+        zero = zeros[0]
+        assert zero['result']['name'] == 'out'
+        assert zero['result']['bbox'] == [[2, 0], [N, N]]
+        assert zero['linear']['add'] is False
+        # first the zeros, then what the assignment computes
+        last = collector.operations[-1]
+        assert last is not zero and last['result']['name'] == 'out'
+        assert last['result']['bbox'] == [[0, 0], [2, N]]
+
+    def test_the_zeros_and_the_assignment_cover_the_tensor_once(self, tensors):
+        t = tensors
+        P = self.partial('P', rows=slice(1, 3))
+        Q = self.partial('Q', cols=slice(1, 3))
+        collector = export([t['out']['ij'] <= P['ik'] * Q['kj']])
+        zeros = self.zeros(collector)
+        assert len(zeros) == 4
+        boxes = [op['result']['bbox'] for op in zeros]
+        boxes.append(collector.operations[-1]['result']['bbox'])
+        covered = [entry for box in boxes for entry in self.entries(box)]
+        assert len(covered) == len(set(covered)), 'two operations write the same entry'
+        assert set(covered) == {(i, j) for i in range(N) for j in range(N)}
+
+    def test_a_whole_assignment_clears_nothing(self, tensors):
+        t = tensors
+        collector = export([t['out']['ij'] <= t['A']['ik'] * t['B']['kj']])
+        assert self.zeros(collector) == []
+
+    def test_an_accumulation_clears_nothing(self, tensors):
+        t = tensors
+        P = self.partial('P', rows=slice(0, 2))
+        collector = export([t['out']['ij'] <= t['out']['ij'] + P['ik'] * t['B']['kj']])
+        assert self.zeros(collector) == []
+
+    def test_the_zeros_are_under_the_guard_of_the_assignment(self, tensors):
+        t = tensors
+        P = self.partial('P', rows=slice(0, 2))
+        collector = export([yf.assignIf(t['flag'][''], t['out']['ij'], P['ik'] * t['B']['kj'])])
+        zeros = self.zeros(collector)
+        assert zeros
+        guard = collector.operations[-1]['condition']
+        assert guard
+        assert all(op['condition'] == guard for op in zeros)
+
+    def test_the_storage_past_the_shape_is_left(self, tensors):
+        from yateto.memory import MemoryLayout
+        arch = useArchitectureIdentifiedBy('dhsw', 'dsm_86', 'cuda')
+        previous = MemoryLayout.DEFAULT_ALIGNMENT_ARCH
+        MemoryLayout.setAlignmentArch(arch)
+        try:
+            rows = 3
+            out = Tensor('out', (rows, N), alignStride=True)
+            P = self.partial('P', rows=slice(0, 1), shape=(rows, N))
+            collector = export([out['ij'] <= P['ik'] * tensors['B']['kj']])
+        finally:
+            MemoryLayout.DEFAULT_ALIGNMENT_ARCH = previous
+        storage = next(t['storage'] for t in collector.tensors if t['name'] == 'out')
+        assert storage['sizes'][0] > rows, 'the layout pads no rows, so there is nothing to leave'
+        assert [op['result']['bbox'] for op in self.zeros(collector)] == [[[1, 0], [rows, N]]]
+
+    def test_only_the_box_of_the_declared_pattern_is_cleared(self, tensors):
+        """What an aligned layout adds to the box of the pattern a tensor
+        declares is no entry anyone reads: the box of an operand that reads the
+        tensor lies within that pattern."""
+        from yateto.memory import MemoryLayout
+        arch = useArchitectureIdentifiedBy('dhsw', 'dsm_86', 'cuda')
+        previous = MemoryLayout.DEFAULT_ALIGNMENT_ARCH
+        MemoryLayout.setAlignmentArch(arch)
+        try:
+            declared = np.zeros((N, N), dtype=bool)
+            declared[0:3, :] = True
+            out = Tensor('out', (N, N), spp=declared, alignStride=True)
+            P = self.partial('P', rows=slice(0, 2))
+            collector = export([out['ij'] <= P['ik'] * tensors['B']['kj']])
+            fits = export([out['ij'] <= self.partial('R', rows=slice(0, 3))['ik'] * tensors['B']['kj']])
+        finally:
+            MemoryLayout.DEFAULT_ALIGNMENT_ARCH = previous
+        storage = next(t['storage'] for t in collector.tensors if t['name'] == 'out')
+        assert storage['start'][0] + storage['sizes'][0] > 3, 'the layout aligns no row past the pattern'
+        assert [op['result']['bbox'] for op in self.zeros(collector)] == [[[2, 0], [3, N]]]
+        # an assignment that writes the whole pattern leaves nothing a reader reaches
+        assert self.zeros(fits) == []
+
+    def test_the_zeros_of_a_view_stay_in_its_window(self, tensors):
+        """A value put into the first entry of two columns of a tensor: the
+        rest of those columns is cleared, and nothing outside them."""
+        first = np.zeros(N)
+        first[0] = 1.0
+        unit = Tensor('unit', (N,), first)
+        value = Tensor('value', (2,))
+        collector = export([tensors['out']['ij'].subslice('j', 1, 3) <= unit['i'] * value['j']])
+        zeros = self.zeros(collector)
+        assert zeros
+        cleared = set()
+        for op in zeros:
+            shift = op['result']['offset'] or [0, 0]
+            cleared |= {(i + shift[0], j + shift[1]) for i, j in self.entries(op['result']['bbox'])}
+        assert cleared == {(i, j) for i in range(1, N) for j in range(1, 3)}
+
+    def test_a_window_of_a_temporary_is_cleared_where_it_was_written(self, tensors):
+        """The first assignment fills the temporary, the second puts a value
+        into two rows of two of its columns: whoever reads the temporary as a
+        whole finds zeros in the other rows of these."""
+        t = Tensor('t', (N, N), temporary=True)
+        P = self.partial('P', rows=slice(0, 2), shape=(N, 2))
+        collector = export([[
+            t['ij'] <= tensors['A']['ik'] * tensors['B']['kj'],
+            t['ij'].subslice('j', 1, 3) <= P['ik'] * Tensor('g', (2, 2))['kj'],
+            tensors['out']['ij'] <= t['ik'] * tensors['A']['kj'],
+        ]])
+        zeros = self.zeros(collector)
+        assert [op['result']['name'] for op in zeros] == ['t']
+        assert zeros[0]['result']['bbox'] == [[2, 0], [N, 2]]
+        assert zeros[0]['result']['offset'] == [0, 1]
+
+    @pytest.mark.parametrize('before', [None, (0, 1), (3, 4)])
+    def test_a_window_of_a_temporary_nobody_wrote_to_is_not(self, tensors, before):
+        """A temporary holds zeros where nothing has written yet, so a window
+        beside the ones written before has nothing to clear."""
+        t = Tensor('t', (N, N), temporary=True)
+        P = self.partial('P', rows=slice(0, 2), shape=(N, 2))
+        statements = [
+            t['ij'].subslice('j', 1, 3) <= P['ik'] * Tensor('g', (2, 2))['kj'],
+            tensors['out']['ij'] <= t['ik'] * tensors['A']['kj'],
+        ]
+        if before is not None:
+            h = Tensor('h', (N, 1))
+            statements.insert(0, t['ij'].subslice('j', *before) <= tensors['A']['ik'] * h['kj'])
+        assert self.zeros(export([statements])) == []
+
+    def test_a_temporary_as_a_whole_starts_over(self, tensors):
+        t = Tensor('t', (N, N), temporary=True)
+        P = self.partial('P', rows=slice(0, 2))
+        collector = export([[
+            t['ij'] <= tensors['A']['ik'] * tensors['B']['kj'],
+            tensors['out']['ij'] <= t['ik'] * tensors['A']['kj'],
+            t['ij'] <= P['ik'] * tensors['B']['kj'],
+            tensors['out']['ij'] <= tensors['out']['ij'] + t['ik'] * tensors['A']['kj'],
+        ]])
+        assert self.zeros(collector) == []
+
+    def test_the_rest_of_a_box_is_a_set_of_boxes_without_overlap(self):
+        from yateto.codegen.factory import ExportFactory
+        outer = [(0, 5), (0, 4)]
+        for inner in ([(1, 3), (1, 3)], [(0, 5), (2, 4)], [(5, 7), (0, 4)], [(0, 5), (0, 4)]):
+            boxes = ExportFactory._boxDifference(outer, inner)
+            covered = [(i, j) for (rows, cols) in boxes for i in range(*rows) for j in range(*cols)]
+            assert len(covered) == len(set(covered))
+            rest = {(i, j) for i in range(5) for j in range(4)
+                    if not (inner[0][0] <= i < inner[0][1] and inner[1][0] <= j < inner[1][1])}
+            assert set(covered) == rest
+
+    def test_a_sparse_storage_with_entries_outside_the_box_is_refused(self, tensors):
+        from yateto.memory import CSCMemoryLayout
+        stored = np.zeros((N, N), dtype=bool)
+        stored[:, 0:2] = True
+        out = Tensor('out', (N, N), spp=stored, memoryLayoutClass=CSCMemoryLayout)
+        P = self.partial('P', rows=slice(0, 2), cols=slice(0, 2))
+        Q = self.partial('Q', rows=slice(0, 2), cols=slice(0, 2))
+        with pytest.raises(NotImplementedError, match='sparse storage'):
+            export([out['ij'] <= P['ik'] * Q['kj']])

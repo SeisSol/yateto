@@ -270,6 +270,24 @@ class TestLivenessAnalysis:
         # At least one of A/B is live at the first action.
         assert "A" in live_vars or "B" in live_vars
 
+    def test_an_update_finds_a_new_result(self, arch):
+        A = Tensor("A", (4, 4))
+        B = Tensor("B", (4, 4))
+        C = Tensor("C", (4, 4))
+        D = Tensor("D", (4, 4))
+        _, cfg = _lower_to_cfg(C["ij"] <= A["ij"] + B["ij"], arch)
+        cfg = LivenessAnalysis().visit(cfg)
+        temporary = next(pp.action.result for pp in cfg if pp.action is not None and pp.action.result.isLocal())
+        result = Variable("D", True, D.memoryLayout(), D.spp(), D)
+        for pp in cfg:
+            if pp.action is not None:
+                pp.action = pp.action.substituted(temporary, result)
+        cfg = LivenessAnalysis().update(cfg, 0, len(cfg) - 2)
+        # D has become a result of the kernel, so its value is needed past the last action
+        assert _live_var_names(cfg[-1].live) == {"C", "D"}
+        updated = [pp.live for pp in cfg]
+        assert updated == [pp.live for pp in LivenessAnalysis().visit(cfg)]
+
 
 # ---------------------------------------------------------------------------
 # SubstituteForward / Backward / RemoveEmptyStatements

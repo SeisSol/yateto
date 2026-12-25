@@ -35,15 +35,39 @@ class LivenessAnalysis(object):
     results = [pp.action.result.viewed() for pp in cfg[:-1]]
     cfg[-1].live = LiveSet({var: Guard.always() for var in results if var.isGlobal()})
     for i in reversed(range(len(cfg)-1)):
-      action = cfg[i].action
-      guard = action.getGuard()
-      live = cfg[i+1].live - {action.result: guard}
-      live = live | {var: guard for var in action.variables()}
-      # the guard has to be read to decide the branch, so its variables are
-      # live regardless of the outcome
-      live = live | {var: Guard.always() for var in action.guardVariables()}
+      cfg[i].live = self._before(cfg[i].action, cfg[i+1].live)
+    return cfg
+
+  def update(self, cfg, first, last):
+    """The analysis after the actions from `first` to `last` have been replaced.
+
+    Nothing changes behind them, and before them only up to the first action
+    that sees the same as it did. A long kernel has thousands of actions, and
+    about as many substitutions that reach over a few of them each.
+
+    This holds as long as the results of the kernel stay the same. The new
+    actions may add one, which is looked after here. They must not take one
+    away: a substitution replaces temporaries only.
+    """
+    written = [cfg[i].action.result.viewed() for i in range(first, last+1)]
+    if any(var.isGlobal() and var not in cfg[-1].live for var in written):
+      return self.visit(cfg)
+    for i in reversed(range(last+1)):
+      live = self._before(cfg[i].action, cfg[i+1].live)
+      if i < first and live == cfg[i].live:
+        break
       cfg[i].live = live
     return cfg
+
+  @staticmethod
+  def _before(action, live):
+    """What is live before an action, given what is live after it."""
+    guard = action.getGuard()
+    live = live - {action.result: guard}
+    live = live | {var: guard for var in action.variables()}
+    # the guard has to be read to decide the branch, so its variables are
+    # live regardless of the outcome
+    return live | {var: Guard.always() for var in action.guardVariables()}
 
 def _guardsCompatible(cfg, rng, definition):
   """Every touched action must run at least as restrictively as `definition`.
@@ -51,6 +75,10 @@ def _guardsCompatible(cfg, rng, definition):
   Otherwise the substituted variable may be read where it was never written.
   """
   return all(cfg[j].action.getGuard().implies(definition) for j in rng)
+
+def _mentions(action, variable):
+  """Whether an action reads or writes a variable."""
+  return action.result.viewed() == variable.viewed() or variable.viewed() in action.variables()
 
 class SubstituteForward(object):
   def visit(self, cfg):
@@ -68,13 +96,14 @@ class SubstituteForward(object):
 
         when = ua.result
         by = ua.term
-        maySubs = all([cfg[j].action.maySubstitute(when, by) for j in range(i, n)]) \
+        touched = [j for j in range(i, n) if _mentions(cfg[j].action, when)]
+        maySubs = all(cfg[j].action.maySubstitute(when, by) for j in touched) \
                   and _guardsCompatible(cfg, range(i, n), ua.getGuard())
         if maySubs:
           for j in range(i, n):
             # a read substitution; the downstream guards stay as they are
             cfg[j].action = cfg[j].action.substituted(when, by)
-          cfg = LivenessAnalysis().visit(cfg)
+          cfg = LivenessAnalysis().update(cfg, i, touched[-1])
 
     return cfg
 
@@ -102,7 +131,7 @@ class SubstituteBackward(object):
             cfg[found].action = cfg[found].action.substituted(when, by, va.getGuard(), term=False)
             for j in range(found+1,i+1):
               cfg[j].action = cfg[j].action.substituted(when, by)
-            cfg = LivenessAnalysis().visit(cfg)
+            cfg = LivenessAnalysis().update(cfg, found, i)
     return cfg
 
 class RemoveEmptyStatements(object):

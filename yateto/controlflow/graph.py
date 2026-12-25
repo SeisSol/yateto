@@ -487,6 +487,18 @@ class LiveSet:
     #: per variable its windows whose values nobody needs, as (box, guard)
     self.overwritten = overwritten or {}
 
+  @classmethod
+  def _of(cls, data: dict, overwritten: dict):
+    """The set that takes over a dictionary of guards as it is.
+
+    There are as many sets as actions, and the analysis builds several on the
+    way to each: coercing all guards over and over took most of its time.
+    """
+    live = cls.__new__(cls)
+    live.data = data
+    live.overwritten = overwritten
+    return live
+
   def __sub__(self, other):
     """Remove variables written by an action.
 
@@ -515,7 +527,7 @@ class LiveSet:
       else:
         result[var] = survives
 
-    return LiveSet(result, overwritten)
+    return LiveSet._of(result, overwritten)
 
   def __or__(self, other):
     if isinstance(other, dict):
@@ -531,7 +543,7 @@ class LiveSet:
     # what is overwritten for the one, the other needs
     overwritten = {var: windows for mine, theirs in ((self, other), (other, self))
                    for var, windows in mine.overwritten.items() if var not in theirs.data}
-    return LiveSet(result, overwritten)
+    return LiveSet._of(result, overwritten)
 
   def __contains__(self, element):
     """``(var, guard) in live`` asks whether var is live anywhere `guard` holds.
@@ -548,6 +560,11 @@ class LiveSet:
         return False
       return not (self.data[var] & guard).isNever()
     return element in self.data
+
+  def __eq__(self, other):
+    if not isinstance(other, LiveSet):
+      return NotImplemented
+    return self.data == other.data and self.overwritten == other.overwritten
 
   def guardOf(self, var):
     return self.data.get(var, Guard.never())

@@ -200,6 +200,30 @@ class TestASliceThroughASparseTensor:
         assert not Sparsity.of(layout, Range(0, 1), Range(0, 1)).scattered
 
 
+class TestTwoSparseOperands:
+    def test_the_operations_are_those_inside_the_product(self, tmp_path, monkeypatch):
+        """The last column of A is empty, so the product ends before the last row of B, which has an
+        entry there."""
+        monkeypatch.setattr(PSpaMM, 'capabilities', lambda self: {'abake': True})
+        arch = useArchitectureIdentifiedBy('dhsw')
+        values = np.zeros((4, 4))
+        values[0, 0] = values[1, 2] = values[3, 2] = 0.5
+        sppB = np.zeros((4, 2))
+        sppB[0, 0] = sppB[2, 0] = sppB[2, 1] = sppB[3, 1] = 1
+        A = Tensor('A', (4, 4), values, memoryLayoutClass=CSCMemoryLayout)
+        B = Tensor('B', (4, 2), sppB, memoryLayoutClass=CSCMemoryLayout)
+        C = Tensor('C', (4, 2))
+        g = Generator(arch)
+        g.add('k', C['ij'] <= A['ik'] * B['kj'])
+        cache = GlobalRoutineCache()
+        g.generate(outputDir=str(tmp_path), gemm_cfg=GeneratorCollection([PSpaMM(arch)]), routine_cache=cache)
+
+        (routine,) = [name for name, _ in cache.cache.routines()]
+        assert routine.startswith('pspamm_absparse_')
+        products = np.count_nonzero(values, axis=0) @ np.count_nonzero(sppB, axis=1)
+        assert f'HardwareFlops = {2 * products};' in (tmp_path / 'kernel.h').read_text()
+
+
 def pspammTakes(sparseB):
     pspamm = PSpaMM(useArchitectureIdentifiedBy('dhsw'))
     return pspamm.supported(8, 4, 4, DENSE, sparseB, False, False, 1.0, 0.0, True, True,

@@ -15,7 +15,7 @@ import tempfile
 import numpy as np
 import pytest
 
-from yateto import Generator, GeneratorCollection, Tensor, simpleParameterSpace
+from yateto import Generator, GeneratorCollection, Scalar, Tensor, simpleParameterSpace
 from yateto.arch import useArchitectureIdentifiedBy
 from yateto.codegen.factory import ExportGenerator
 from yateto.type import Datatype
@@ -1097,3 +1097,29 @@ class TestStorageCoversItsBox:
             storage = t['storage']
             ends = [start + size for start, size in zip(storage['start'], storage['sizes'])]
             assert all(end <= extent for end, extent in zip(ends, storage['shape'])), t['name']
+
+
+class TestAssignmentsToWindows:
+    """What an assignment to a window defines is the box of its result.
+
+    An assignment defines the whole of what it assigns to, with zeros where the
+    value has no entries. For a tensor, an exporter knows how far that is. A
+    window it knows by the box of the result alone, so the box has to name the
+    window, also where the passes over the control flow have put the value
+    there in place of a temporary that reached less.
+    """
+
+    @pytest.mark.parametrize('value', [
+        lambda P: Scalar('s') * P['ij'],
+        lambda P: -P['ij'],
+        lambda P: P['ij'] + P['ij'],
+    ], ids=['scaled', 'negated', 'sum'])
+    def test_the_box_names_the_window(self, tensors, value):
+        t = tensors
+        P = Tensor('P', (N, 1), spp={(1, 0): True})
+        collector = export([t['out']['ij'].subslice('j', 2, 3) <= value(P)])
+        first = collector.operations[0]
+        assert first['linear']['add'] is False
+        assert first['result']['name'] == 'out' and first['result']['sliced']
+        assert first['result']['bbox'] == [[0, 0], [N, 1]]
+        assert first['args'][0]['bbox'] == [[1, 0], [2, 1]]

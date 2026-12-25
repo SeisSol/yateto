@@ -1,5 +1,5 @@
 from ..ast.node import Node, FusedGEMMs, LoopOverGEMM
-from .. import ops
+from .. import aspp, ops
 from ..ast.indices import BoundingBox, Indices, Range
 from collections import OrderedDict
 from typing import Dict, List
@@ -21,7 +21,26 @@ class Variable(object):
     return self.substituted(when, by).memoryLayout().isCompatible(self.eqspp())
 
   def substituted(self, when, by, memoryLayout=None):
-    return by if self == when else self
+    return by.covering(self.eqspp()) if self == when else self
+
+  def covering(self, eqspp):
+    """This variable as the place of a value with the pattern `eqspp`.
+
+    The pattern belongs to an occurrence and not to a name: a temporary that
+    takes over the storage of the first summand holds the whole sum from then
+    on, and the pattern of that summand would cut the sum off. An occurrence
+    that moves here therefore brings its pattern along.
+
+    It covers the one of this variable, too. The place is read as far as that
+    one reaches, so a statement that assigns to it owes zeros where the value
+    has no entries. The host writes them wherever there is storage; an
+    exporter that assigns to a window knows the window by this pattern alone.
+    """
+    both = aspp.add(self._eqspp, eqspp)
+    if aspp.array_equal(both, self._eqspp):
+      return self
+    return Variable(self.name, self.writable, self._memoryLayout, both,
+                    self.tensor, self.is_temporary, self.datatype)
 
   def resultCompatible(self, result):
     return result.memoryLayout().isCompatible(self.eqspp())
@@ -88,7 +107,15 @@ class VariableView(object):
     return self.substituted(when, by).memoryLayout().isCompatible(self.eqspp())
 
   def substituted(self, when, by, memoryLayout=None):
-    return by if self == when else self
+    return by.covering(self.eqspp()) if self == when else self
+
+  def covering(self, eqspp):
+    """This window as the place of a value with the pattern `eqspp`; see
+    `Variable.covering`."""
+    both = aspp.add(self._eqspp, eqspp)
+    if aspp.array_equal(both, self._eqspp):
+      return self
+    return VariableView(self.variable, self._memoryLayout, both)
 
   @property
   def datatype(self):

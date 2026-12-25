@@ -27,9 +27,10 @@ These tests check:
 """
 from __future__ import annotations
 
+import numpy as np
 import pytest
 
-from yateto import Tensor
+from yateto import Scalar, Tensor
 from yateto.arch import useArchitectureIdentifiedBy
 from yateto.ast.cost import BoundingBoxCostEstimator
 from yateto.ast.transformer import (
@@ -127,6 +128,34 @@ class TestVariable:
         # Same name -> same hash, insertable into a set without dups.
         s = {a, b}
         assert len(s) == 1
+
+    def test_a_moved_occurrence_covers_its_pattern_and_the_one_of_its_place(self, arch):
+        from yateto import aspp
+        from yateto.memory import DenseMemoryLayout
+        ml = DenseMemoryLayout((3, 3))
+
+        def rows(*reached):
+            return aspp.general(np.array([[row in reached] * 3 for row in range(3)]))
+
+        first = Variable("_tmp0", True, ml, rows(0), is_temporary=True)
+        last = Variable("_tmp1", True, ml, rows(2), is_temporary=True)
+        total = Variable("_tmp2", True, ml, aspp.dense((3, 3)), is_temporary=True)
+
+        # a sum in the storage of its first summand reaches further than that summand
+        moved = total.substituted(total, first)
+        assert moved == first
+        assert moved.eqspp().as_ndarray().all()
+        assert first.eqspp().as_ndarray().sum() == 3
+        # a summand in the place of the sum: that place is read as a whole
+        assert first.substituted(first, total) is total
+        assert first.substituted(first, last).eqspp().as_ndarray()[:, 0].tolist() == [True, False, True]
+        # a window moves the same way
+        window = VariableView(first, ml, rows(0))
+        moved = total.substituted(total, window)
+        assert isinstance(moved, VariableView)
+        assert moved.eqspp().as_ndarray().all()
+        assert VariableView(total, ml, total.eqspp()).substituted(total, first).eqspp().as_ndarray().all()
+        assert first.substituted(first, window) is window
 
     def test_set_writable_only_matches_by_name(self, arch):
         from yateto.memory import DenseMemoryLayout
@@ -264,6 +293,33 @@ class TestCopyPropagation:
         after = sum(1 for pp in cfg if pp.action is not None)
         # The pipeline must not grow the CFG.  It usually shrinks it.
         assert after <= before
+
+    def test_a_sum_keeps_its_pattern_in_the_storage_of_a_summand(self, arch):
+        """``_tmp2 = _tmp0; _tmp2 += _tmp1; _tmp3 = s * _tmp2``: the sum takes over the storage of its
+        first summand, which an aligned stride makes large enough.  That summand reaches one row; what
+        is scaled is the sum, which reaches all of them."""
+        a = Tensor("a", (4, 1), spp={(0, 0): True}, alignStride=True)
+        b = Tensor("b", (4, 1), alignStride=True)
+        x = Tensor("x", (1, 3), alignStride=True)
+        d = Tensor("d", (4, 3), alignStride=True)
+        c = Tensor("c", (4, 3), alignStride=True)
+        product = a["ik"] * x["kj"] + b["ik"] * x["kj"]
+        _, cfg = _lower_to_cfg(c["ij"] <= d["ij"] + Scalar("s") * product, arch)
+        cfg = MergeScalarMultiplications().visit(cfg)
+        cfg = LivenessAnalysis().visit(cfg)
+        cfg = SubstituteForward().visit(cfg)
+        cfg = SubstituteBackward().visit(cfg)
+        cfg = RemoveEmptyStatements().visit(cfg)
+        cfg = MergeActions().visit(cfg)
+
+        copies = [pp.action for pp in cfg if pp.action is not None and pp.action.isRHSVariable()]
+        scaled = [action for action in copies if not action.hasTrivialScalar()]
+        assert len(scaled) == 1
+        assert scaled[0].term.eqspp().as_ndarray().all()
+        assert scaled[0].result.eqspp().as_ndarray().all()
+        added = [action for action in copies if action.term == scaled[0].result and action.add]
+        assert len(added) == 1
+        assert added[0].term.eqspp().as_ndarray().all()
 
 
 # ---------------------------------------------------------------------------

@@ -4,7 +4,9 @@ Without masks, as on AVX2 or NEON, PSpaMM takes whole vectors of rows only. The
 layouts pad the rows to the vectors a build aligns to, and a build may align to
 less than its host has: with two fused simulations in double precision, the
 rows are the simulations, and nothing is to pad them. AVX2 has vectors of half
-the width for those; what fills none of them is not for PSpaMM.
+the width for those; what fills none of them is not for PSpaMM, but where it
+builds the values of a sparse A in: the kernel for those masks the last rows
+itself (see test_pspamm_values.py).
 """
 from __future__ import annotations
 
@@ -50,6 +52,15 @@ class TestTheArchitecture:
     ])
     def test_of_a_host_with_masks_takes_any_rows(self, host, expected):
         assert {gemmgen.pspammArch(host, rows, Datatype.F64) for rows in range(1, 9)} == {expected}
+
+    @pytest.mark.parametrize('host, expected', [
+        ('hsw', 'hsw'), ('rome', 'hsw'), ('avx2-256', 'hsw'), ('avx2-128', 'hsw128'),
+    ])
+    def test_of_avx2_takes_any_rows_where_the_routine_masks_the_last_ones(self, host, expected):
+        assert {gemmgen.pspammArch(host, rows, Datatype.F64, ('hsw',)) for rows in range(1, 9)} == {expected}
+
+    def test_of_another_host_does_not_change_with_the_masks_of_avx2(self):
+        assert gemmgen.pspammArch('neon', 1, Datatype.F64, ('hsw',)) is None
 
 
 def aligned(name, alignment):

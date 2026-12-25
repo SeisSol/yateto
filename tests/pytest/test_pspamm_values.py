@@ -18,6 +18,7 @@ import numpy as np
 import pytest
 
 from yateto import Generator, Tensor, useArchitectureIdentifiedBy
+from yateto.arch import HostArchDefinition, deriveArchitecture, fixArchitectureGlobal
 from yateto.codegen.gemm import gemmgen
 from yateto.codegen.gemm.descriptor import GemmDescriptor
 from yateto.gemm_configuration import DENSE, GeneratorCollection, PSpaMM, Sparsity
@@ -84,6 +85,14 @@ def elementwise():
     return values
 
 
+def patternOfB():
+    """Three entries in every column of an 8 by 4."""
+    pattern = np.zeros((8, 4), dtype=bool)
+    for column in range(4):
+        pattern[[column, column + 2, column + 4], column] = True
+    return pattern
+
+
 def pspammTakes(sparseA):
     pspamm = PSpaMM(useArchitectureIdentifiedBy('dskx'))
     return pspamm.supported(6, 4, 8, sparseA, DENSE, False, False, 1.0, 0.0, False, True,
@@ -116,6 +125,26 @@ class TestWhatPSpaMMTakes:
 
         assert not pspammTakes(Sparsity.of(layout))
 
+    @pytest.mark.parametrize('datatype, ellpack, takes', [
+        (Datatype.F64, ['hsw', 'skx'], True), (Datatype.F32, ['hsw', 'skx'], True),
+        (Datatype.F16, ['hsw', 'skx'], False), (Datatype.F64, ['skx'], False),
+    ])
+    def test_rows_that_fill_no_vector_where_it_masks_the_last_ones(self, capabilities, datatype, ellpack, takes):
+        """AVX2 has no masks for the kernels that read A, but the one with its values built in
+        masks what it loads and stores of the last rows."""
+        capabilities.update(abake=True, ellpack=ellpack)
+        pspamm = PSpaMM(useArchitectureIdentifiedBy('dhsw'))
+        layout = csc(elementwise()[:5]).memoryLayout()
+
+        def supported(sparseA, sparseB=DENSE):
+            return pspamm.supported(5, 4, 8, sparseA, sparseB, False, False, 1.0, 0.0, False, True,
+                                    datatype, datatype, datatype, 'cpu')
+
+        assert takes == supported(Sparsity.of(layout, constant=True))
+        assert not supported(Sparsity.of(layout))
+        # that kernel gathers from a dense B
+        assert not supported(Sparsity.of(layout, constant=True), Sparsity.of(csc(patternOfB()).memoryLayout()))
+
     def test_a_dense_operand_is_dense_whatever_its_values(self):
         layout = Tensor('D', (6, 8), np.ones((6, 8))).memoryLayout()
 
@@ -133,17 +162,49 @@ def bakingPspamm():
         pytest.skip('needs a PSpaMM that builds the values of A in')
 
 
-def generate(directory, tensors):
+def generate(directory, tensors, alignment=32):
     """C = A B for each A given, with PSpaMM as the only tool, for AVX2."""
-    arch = useArchitectureIdentifiedBy('dhsw')
+    arch = deriveArchitecture(HostArchDefinition('hsw', 'F64', alignment, False), None)
+    fixArchitectureGlobal(arch)
     g = Generator(arch)
     B = Tensor('B', (8, 4))
-    C = Tensor('C', (6, 4), alignStride=True)
+    C = Tensor('C', (tensors[0].shape()[0], 4), alignStride=True)
     for index, A in enumerate(tensors):
         g.add(f'k{index}', C['ij'] <= A['ik'] * B['kj'])
     directory.mkdir()
     g.generate(str(directory), gemm_cfg=GeneratorCollection([PSpaMM(arch)]))
     return (directory / 'subroutine.cpp').read_text(), C.memoryLayout().stridei(1)
+
+
+def run(directory, out):
+    """64 values from the start of C on, which held -77, as the routine leaves them. A is passed as NaN."""
+    (directory / 'main.cpp').write_text(
+        '#include <cmath>\n#include <cstdio>\n#include "kernel.h"\n'
+        'long long libxsmm_num_total_flops = 0;\nlong long pspamm_num_total_flops = 0;\n'
+        'int main() {\n'
+        '  alignas(64) static double A[64], B[32], C[64];\n'
+        '  for (int i = 0; i < 64; ++i) { A[i] = NAN; C[i] = -77; }\n'
+        '  for (int i = 0; i < 32; ++i) B[i] = 0.25 * (i % 5) - 0.5;\n'
+        '  yateto::kernel::k0 krnl;\n'
+        '  krnl.A = A; krnl.B = B; krnl.C = C;\n'
+        '  krnl.execute();\n'
+        '  for (int i = 0; i < 64; ++i) printf("%.17g\\n", C[i]);\n'
+        '  return 0;\n'
+        '}\n')
+    include = os.path.join(os.path.dirname(__file__), '..', '..', 'include')
+    sources = [str(directory / 'main.cpp')] + [str(out / name) for name in
+                                               ('kernel.cpp', 'subroutine.cpp', 'init.cpp', 'pool.cpp', 'tensor.cpp')
+                                               if (out / name).exists()]
+    built = subprocess.run(['c++', '-std=c++17', '-mavx2', '-mfma', f'-I{include}', f'-I{out}', *sources,
+                            '-o', str(directory / 'baked')], capture_output=True, text=True)
+    assert built.returncode == 0, built.stderr
+    ran = subprocess.run([str(directory / 'baked')], capture_output=True, text=True, check=True)
+    return np.array([float(x) for x in ran.stdout.split()])
+
+
+def expected(values):
+    """The product with the B of `run`."""
+    return values @ (0.25 * (np.arange(32) % 5) - 0.5).reshape(4, 8).T
 
 
 def runsAVX2():
@@ -178,34 +239,29 @@ class TestTheRoutine:
         assert 'pspamm_' not in code
 
     @pytest.mark.skipif(shutil.which('c++') is None or not runsAVX2(), reason='needs a C++ compiler and AVX2')
-    def test_reads_nothing_of_A(self, tmp_path):
-        """A passed as NaN: what comes out is what the values say."""
+    @pytest.mark.parametrize('rows', [6, 5, 4, 1])
+    def test_reads_nothing_of_A(self, tmp_path, rows):
+        """A passed as NaN: what comes out is what the values say, also where the rows fill no vector."""
         bakingPspamm()
-        values = elementwise()
+        values = elementwise()[:rows]
         out = tmp_path / 'out'
-        _, ldc = generate(out, [csc(values)])
-        (tmp_path / 'main.cpp').write_text(
-            '#include <cmath>\n#include <cstdio>\n#include "kernel.h"\n'
-            'long long libxsmm_num_total_flops = 0;\nlong long pspamm_num_total_flops = 0;\n'
-            'int main() {\n'
-            '  alignas(64) static double A[64], B[32], C[64];\n'
-            '  for (int i = 0; i < 64; ++i) { A[i] = NAN; C[i] = 0; }\n'
-            '  for (int i = 0; i < 32; ++i) B[i] = 0.25 * (i % 5) - 0.5;\n'
-            '  yateto::kernel::k0 krnl;\n'
-            '  krnl.A = A; krnl.B = B; krnl.C = C;\n'
-            '  krnl.execute();\n'
-            '  for (int i = 0; i < 64; ++i) printf("%.17g\\n", C[i]);\n'
-            '  return 0;\n'
-            '}\n')
-        include = os.path.join(os.path.dirname(__file__), '..', '..', 'include')
-        sources = [str(tmp_path / 'main.cpp')] + [str(out / name) for name in
-                                                  ('kernel.cpp', 'subroutine.cpp', 'init.cpp', 'pool.cpp', 'tensor.cpp')
-                                                  if (out / name).exists()]
-        built = subprocess.run(['c++', '-std=c++17', '-mavx2', '-mfma', f'-I{include}', f'-I{out}', *sources,
-                                '-o', str(tmp_path / 'baked')], capture_output=True, text=True)
-        assert built.returncode == 0, built.stderr
-        ran = subprocess.run([str(tmp_path / 'baked')], capture_output=True, text=True, check=True)
-        C = np.array([float(x) for x in ran.stdout.split()])[:4 * ldc].reshape(4, ldc).T[:6]
-        B = (0.25 * (np.arange(32) % 5) - 0.5).reshape(4, 8).T
+        code, ldc = generate(out, [csc(values)])
+        assert 'pspamm_A_table' in code
+        C = run(tmp_path, out)[:4 * ldc].reshape(4, ldc).T[:rows]
 
-        assert np.allclose(C, values @ B, rtol=0, atol=1e-14)
+        assert np.allclose(C, expected(values), rtol=0, atol=1e-14)
+
+    @pytest.mark.skipif(shutil.which('c++') is None or not runsAVX2(), reason='needs a C++ compiler and AVX2')
+    @pytest.mark.parametrize('rows', [2, 6])
+    def test_writes_nothing_behind_its_rows(self, tmp_path, rows):
+        """In a build that aligns to half a vector, nothing pads the rows of C to a whole one."""
+        bakingPspamm()
+        values = elementwise()[:rows]
+        out = tmp_path / 'out'
+        code, ldc = generate(out, [csc(values)], alignment=16)
+        assert 'pspamm_A_table' in code
+        assert ldc == rows
+        C = run(tmp_path, out)
+
+        assert np.allclose(C[:4 * ldc].reshape(4, ldc).T, expected(values), rtol=0, atol=1e-14)
+        assert np.all(C[4 * ldc:] == -77)

@@ -421,7 +421,7 @@ def pspammCapabilities(cmd):
     return {}
   return capabilities if isinstance(capabilities, dict) else {}
 
-def pspammArch(host, rows, datatype):
+def pspammArch(host, rows, datatype, masked=()):
   """How PSpaMM calls the architecture `host` for a product with `rows` rows of
   `datatype`, or None where it cannot do one.
 
@@ -429,14 +429,17 @@ def pspammArch(host, rows, datatype):
   the host, unless the build aligns to less: with two fused simulations in
   double precision, say, whose rows are the simulations. AVX2 and LASX have
   vectors of half the width as well, and the widest ones that fit are taken.
+
+  `masked` lists the architectures (hsw for AVX2) on which the routine of this
+  product takes any number of rows all the same, see `PSpaMM.masked`.
   """
   size = rows * datatype.size()
   if host in ['hsw', 'naples', 'rome', 'milan', 'avx2-256']:
     # names are Zen1, Zen2, Zen3, respectively
     # no explicit support for these archs yet, but they have the same instruction sets (AVX2+FMA3) that HSW also needs
-    return 'hsw' if size % 32 == 0 else 'hsw128' if size % 16 == 0 else None
+    return 'hsw' if 'hsw' in masked or size % 32 == 0 else 'hsw128' if size % 16 == 0 else None
   if host == 'avx2-128':
-    return 'hsw128' if size % 16 == 0 else None
+    return 'hsw128' if 'hsw' in masked or size % 16 == 0 else None
   if host == 'lasx':
     return 'lasx' if size % 32 == 0 else 'lsx' if size % 16 == 0 else None
   if host == 'lsx':
@@ -468,6 +471,7 @@ class ExecuteGemmGen(RoutineGenerator):
     self._mode = gemm_cfg.operation_name
     self._cmd = gemm_cfg.cmd
     self._blockSize = gemm_cfg.blockSize(gemmDescr['M'], gemmDescr['N'], gemmDescr['K']) if hasattr(gemm_cfg, 'blockSize') else dict()
+    self._masked = gemm_cfg.masked(valuesA is not None, sppB is not None, gemmDescr['datatypeC']) if hasattr(gemm_cfg, 'masked') else ()
 
   def __eq__(self, other):
     return self._arch == other._arch and \
@@ -528,7 +532,7 @@ Stderr: {result.stderr}""")
         Datatype.F64: 'D'
       }[self._gemmDescr['datatypeC']]
 
-      pspamm_arch = pspammArch(cpu_arch, self._gemmDescr['M'], self._gemmDescr['datatypeC'])
+      pspamm_arch = pspammArch(cpu_arch, self._gemmDescr['M'], self._gemmDescr['datatypeC'], self._masked)
       assert pspamm_arch is not None, 'PSpaMM.supported tells which products it can do'
       argList = [
         self._cmd,

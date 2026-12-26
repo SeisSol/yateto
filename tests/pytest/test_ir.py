@@ -337,8 +337,9 @@ class TestReduction:
         assert 'double _acc = 0.0;' in body
         assert 'z[0] = _acc;' in body
 
-    def test_accumulating_uses_the_operation_that_was_folded(self):
-        u, reduction = rowFold(ops.Add())
+    @pytest.mark.parametrize('folded', [ops.Add(), ops.Mul(), ops.Max(), ops.Min()])
+    def test_accumulating_adds_whatever_was_folded(self, folded):
+        u, reduction = rowFold(folded)
         assert 'u[1*_i] += _acc;' in emit([u['i'] <= u['i'] + reduction])
 
     def test_the_flops_count_one_combination_per_step(self):

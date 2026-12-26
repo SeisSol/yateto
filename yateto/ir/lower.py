@@ -132,15 +132,16 @@ def lowerReduction(op):
                          contribution.region(), op.result.datatype,
                          name='_acc'))
 
-  # The factor scales the fold, and accumulating into the destination combines
-  # with the operation that was folded -- not with an addition, which for
-  # anything but a sum would be a different statement.
-  value = scaled(folded, factor, op.result.datatype)
-  if value is not folded:
-    body.add(value)
-  body.add(Store(Buffer.fromDescription(op.result),
-                 [indices[index] for index in op.result.indices],
-                 value, op.optype if op.add else None))
+  if op.sumRange.size() < op.terms[0].indices.indexSize(op.sumIndex) \
+     and op.optype.neutral(op.result.datatype) != 0:
+    # the operand is zero in the rest of the index, which a sum does not notice
+    # but a maximum does
+    rest = body.add(Const(0, op.result.datatype))
+    folded = body.add(Arith(op.optype, [folded, rest], op.result.datatype))
+
+  # Whatever is folded, what comes out is added to the destination like any
+  # other value.
+  _store(body, op, indices, folded, factor)
   return region
 
 

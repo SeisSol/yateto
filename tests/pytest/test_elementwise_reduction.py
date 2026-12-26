@@ -310,6 +310,20 @@ class TestNarrowOperands:
         code = self.emit(arch, C['ij'] <= yf.mul(P['ij'], yf.abs(B['ij'])), tmp_path)
         assert re.search(r'for \(int _j = 0; _j < 2; \+\+_j\) \{\s*for \(int _i = 1; _i < 4; \+\+_i\) \{[^{}]*C\[', code)
 
+    def test_a_fold_takes_the_zeros_beyond_its_operand_into_account(self, run_unit_tests):
+        """The largest of some negative numbers and a zero is the zero."""
+        pattern = np.zeros((N, N), dtype=bool)
+        pattern[1:4, :2] = True
+        P, A, u = Tensor('P', (N, N), spp=pattern), Tensor('A', (N, N)), Tensor('u', (N,))
+        kernels = {}
+        for name, fold in {'max': yf.max, 'min': yf.min, 'prod': yf.prod, 'sum': yf.sum}.items():
+            kernels[name] = u['i'] <= fold(P['ij'], 'j')
+            kernels[f'{name}Negative'] = u['i'] <= fold(-1.0 * yf.abs(P['ij']), 'j')
+            kernels[f'{name}Added'] = u['i'] <= u['i'] + fold(P['ij'], 'j')
+            kernels[f'{name}Whole'] = u['i'] <= u['i'] + fold(A['ij'], 'j')
+        code = run_unit_tests(kernels)
+        assert 'yateto::max(_acc, 0.0)' in code and 'u[1*_i] = _acc * 0.0;' in code
+
 
 class TestZeroScale:
     """A zero scale factor is a zero fill, and nothing at all where the result

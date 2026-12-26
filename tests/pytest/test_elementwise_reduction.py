@@ -301,6 +301,22 @@ class TestNarrowOperands:
         with pytest.raises(Exception, match='Index merge failed'):
             self.emit(arch, out['ic'] <= yf.add(wide['ic'], narrow['ic']), tmp_path)
 
+    def test_a_fold_takes_the_zeros_beyond_its_operand_into_account(self, run_unit_tests):
+        """The largest of some negative numbers and a zero is the zero."""
+        pattern = np.zeros((N, N), dtype=bool)
+        pattern[1:4, :2] = True
+        P, A, u = Tensor('P', (N, N), spp=pattern), Tensor('A', (N, N)), Tensor('u', (N,))
+        kernels = {}
+        for name, fold in {'max': yf.max, 'min': yf.min, 'prod': yf.prod, 'sum': yf.sum}.items():
+            kernels[name] = u['i'] <= fold(P['ij'], 'j')
+            kernels[f'{name}Negative'] = u['i'] <= fold(-1.0 * yf.abs(P['ij']), 'j')
+            kernels[f'{name}Added'] = u['i'] <= u['i'] + fold(P['ij'], 'j')
+            kernels[f'{name}Whole'] = u['i'] <= u['i'] + fold(A['ij'], 'j')
+        code = run_unit_tests(kernels)
+        # a sum does not notice zeros
+        assert '_acc = yateto::max(_acc, 0.0);' in code and '_acc = (_acc) + (0.0);' not in code
+
+
 
 class TestZeroScale:
     """A zero scale factor is a zero fill, and nothing at all where the result

@@ -38,3 +38,10 @@ generator.generate(output_dir, gemm_cfg=GeneratorCollection([LIBXSMM(arch), Eige
 ```
 
 Note that the interfaces Yateto generates require C++17.
+
+The operands that a kernel is given have to lie apart: none of them may share memory with one
+that the kernel writes. Statements that follow each other may run entry by entry in one loop,
+and a value that has been computed or read once stays in a register.
+
+GCC should compile the kernels with `-fno-trapping-math` (and `-fno-math-errno`). Otherwise it
+does not vectorize a loop with a division under a condition (or with a square root).

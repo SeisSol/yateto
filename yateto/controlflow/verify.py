@@ -17,10 +17,14 @@ import collections
 from ..ast.indices import BoundingBox, Range
 
 
-def verify(region):
-  """The findings, or an empty list where the graph is as it is taken to be."""
+def verify(region, reuse=False):
+  """The findings, or an empty list where the graph is as it is taken to be.
+
+  `reuse`: whether equal computations were made one. What is a part of one sum
+  may then be a value that somebody else needs as it is.
+  """
   cfg = region.ops
-  return _generatable(cfg) + _definitions(cfg) + _guards(cfg)
+  return _generatable(cfg) + _definitions(cfg, partialSums=reuse) + _guards(cfg)
 
 
 def _generatable(cfg):
@@ -39,14 +43,15 @@ def _generatable(cfg):
           if not action.standsUp()]
 
 
-def _definitions(cfg):
+def _definitions(cfg, partialSums=False):
   """An entry of a temporary is defined once, and after that it is at most
   accumulated into or scaled in place.
 
   A run of these is one definition in several steps, and the code generators
   rest on it being a run: a product accumulating into what is already there
   writes with beta = 1 rather than into a buffer of its own. Something reading
-  it in between would be reading half a definition.
+  it in between would be reading half a definition -- unless there are
+  `partialSums`, which are values of their own as long as somebody reads them.
 
   A temporary may be defined window by window, as a sum over blocks or a
   product at points is. What is asked is then asked of the entries the windows
@@ -77,7 +82,7 @@ def _definitions(cfg):
         break
       between = sorted({at for at, reached in read[name] for start, defined, _ in before
                         if start < at < position and _shared(reached, box, defined)})
-      if between:
+      if between and not partialSums:
         findings.append(
           f'"{name}" is read at {between}, between the steps that define it')
         break

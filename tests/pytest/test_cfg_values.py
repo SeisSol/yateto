@@ -151,7 +151,7 @@ def tensorsOf(program, sparse=None, temporary=()):
     return tensors
 
 
-def check(arch, program, target='cpu', **kwargs):
+def check(arch, program, target='cpu', reuse=False, **kwargs):
     """Both graphs of the kernel leave what numpy says; returns the one of the kernel."""
     tensors = tensorsOf(program, **kwargs)
     kept = [name for name, tensor in tensors.items() if not tensor.temporary]
@@ -175,8 +175,8 @@ def check(arch, program, target='cpu', **kwargs):
     kernel.prepareUntilUnitTest(arch)
     # now rather than later: the next passes rewrite the nodes of this graph as well
     compare(kernel.cfg, {name: DenseMemoryLayout(tensors[name].shape()) for name in kept})
-    kernel.prepareUntilCodeGen(BoundingBoxCostEstimator)
-    assert verify(kernel.cfg) == [], listing(program, kernel.cfg)
+    kernel.prepareUntilCodeGen(BoundingBoxCostEstimator, reuse=reuse)
+    assert verify(kernel.cfg, reuse) == [], listing(program, kernel.cfg)
     compare(kernel.cfg, {name: tensors[name].memoryLayout() for name in kept})
     return kernel.cfg
 
@@ -242,15 +242,19 @@ class TestRandomKernels:
     PROGRAMS = 40
 
     @staticmethod
-    def program(rng, temporaries, windows, conditions, transposed, written):
+    def program(rng, temporaries, windows, conditions, transposed, written, again=False):
         known = ['A', 'B', 'C', 'D']
+        used = []
 
         def factor(indices):
             return rng.choice(known), indices[::-1] if transposed and rng.random() < 0.3 else indices
 
         def term():
+            if again and used and rng.random() < 0.6:
+                return rng.choice(used)
             factors = [factor('ik'), factor('kj')] if rng.random() < 0.4 else [factor('ij')]
-            return rng.choice([None, None, -1.0, 2.0]), factors
+            used.append((rng.choice([None, None, -1.0, 2.0]), factors))
+            return used[-1]
 
         program = []
         for _ in range(rng.randint(2, 5)):
@@ -277,13 +281,14 @@ class TestRandomKernels:
         pattern[rng.randrange(N), rng.randrange(N)] = True
         return Tensor(name, (N, N), spp=pattern, memoryLayoutClass=rng.choice([DenseMemoryLayout, CSCMemoryLayout]))
 
+    @pytest.mark.parametrize('reuse', [False, True])
     @pytest.mark.parametrize('features', FEATURES)
-    def test_leaves_what_the_statements_say(self, arch, features):
+    def test_leaves_what_the_statements_say(self, arch, features, reuse):
         rng = random.Random(features)
         wanted = {'temporaries': False, 'windows': False, 'conditions': False, 'transposed': False,
                   'sparse': False, 'target': 'cpu', **FEATURES[features]}
         sparse, target = wanted.pop('sparse'), wanted.pop('target')
         for _ in range(self.PROGRAMS):
-            program = self.program(rng, written=['C', 'D'] if sparse else ['A', 'B', 'C', 'D'], **wanted)
+            program = self.program(rng, written=['C', 'D'] if sparse else ['A', 'B', 'C', 'D'], again=reuse, **wanted)
             patterns = {name: self.pattern(name, rng) for name in ('A', 'B')} if sparse else None
-            check(arch, program, target=target, sparse=patterns, temporary=['S', 'T'])
+            check(arch, program, target=target, reuse=reuse, sparse=patterns, temporary=['S', 'T'])

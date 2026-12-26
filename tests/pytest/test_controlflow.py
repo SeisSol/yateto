@@ -418,6 +418,8 @@ class TestVerify:
                         ProgramAction.copy(C, tmp, add=False)])
         found, = verify(graph)
         assert '_tmp0' in found and 'between the steps' in found
+        # it may be a value of its own that two statements need
+        assert verify(graph, reuse=True) == []
 
     def _windows(self):
         """The two halves of a temporary, and the columns between them."""

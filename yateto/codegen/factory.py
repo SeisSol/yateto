@@ -825,6 +825,13 @@ class ExportGenerator:
     that opts into it, and its layouts reach the exporter in the fields every
     layout does; a stride the rule makes differ from the stored size of an
     element is stated in `binding`.
+  - a reduction's `extents` -- how far the indices of its operand go, in the
+    order of the operand's `indices`. An operand's shape and box are the ones
+    of its storage, which may leave out entries that are zero in every
+    element. A sum misses nothing there, but a minimum, a maximum or a
+    product does: with `extents` an exporter knows that there are such
+    entries. One that reads no `extents` folds what is stored, as every
+    exporter did before.
 
   An attribute that changes what the stored numbers *mean* -- a scale, a
   storage precision, an inner layout -- cannot travel that way, since an
@@ -1714,10 +1721,13 @@ class ExportFactory(KernelFactory):
     result = self._result(result, IndexedTensorDescription.fromNode(result, node), add, condition)
     argnodes = [self._nodeTensor(arguments[0], node.term())]
 
+    indices = node.term().indices
     description = {
       'type': 'reduction',
       'result': result,
       'args': argnodes,
+      # how far the operand's indices go, in the order of its `indices`
+      'extents': [int(indices.indexSize(index)) for index in indices],
       'condition': self._handleCondition(condition),
       'linear': {
         'alpha': self._scalarTensor(scalar),

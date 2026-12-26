@@ -88,14 +88,13 @@ class FusedGemmsTinytc:
                         [IntImmValue(IntegerType.index, s) for s in sizes])
 
             alpha = bb.add(
-                ConstantInst(toTinyTCImmediate(toTinyTCType(res.datatype), statement.alpha)))
+                ConstantInst(toTinyTCImmediate(res.datatype, statement.alpha)))
             op1_sub = bb.add(
                 SubviewInst(op1_val, *offsetSizeLists(op1.memoryLayout, m, k)))
             op2_sub = bb.add(
                 SubviewInst(op2_val, *offsetSizeLists(op2.memoryLayout, k, n)))
             beta = bb.add(
-                ConstantInst(toTinyTCImmediate(toTinyTCType(res.datatype),
-                                               1.0 if statement.add else 0.0)))
+                ConstantInst(toTinyTCImmediate(res.datatype, 1.0 if statement.add else 0.0)))
             res_sub = bb.add(
                 SubviewInst(res_val, *offsetSizeLists(res.memoryLayout, m, n)))
 
@@ -115,7 +114,7 @@ class FusedGemmsTinytc:
         for key, val in args.items():
             name = f'_tmp{val.name}' if val.name.isnumeric() else val.name
             wrapper_args.append(
-                TinytcKernelArgument(name, key, is_constant[key],
+                TinytcKernelArgument(name, tensors[key].datatype, key, is_constant[key],
                                      tensors[key].is_temporary, key in modified))
         wrapper = TinytcWrapper(kernel, wrapper_args)
         cpp(wrapper.call())

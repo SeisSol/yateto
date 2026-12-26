@@ -125,7 +125,7 @@ class TestFallback:
         struct = self.struct('k1')
         assert '* C' not in struct and '** C' not in struct
         body = self.files['kernel.cpp'].split('k1::execute')[1]
-        assert '(0.5) * (A[0])' in body
+        assert '0.5 * A[0]' in body
         assert 'C[' not in body
 
     def test_the_generation_says_so(self):
@@ -318,8 +318,8 @@ class TestMaterialization:
         A = Tensor('A', (N, N))
         out = Tensor('out', (N, N))
         body = self.emitted(tmp_path, [out['ij'] <= immediate['ij'] * A['ij']])
-        assert '(0.5) * (A[0])' in body
-        assert '(-1.0) * (A[9])' in body
+        assert '0.5 * A[0]' in body
+        assert '-1.0 * A[9]' in body
 
     def test_nothing_is_read_for_it(self, tmp_path, immediate):
         A = Tensor('A', (N, N))
@@ -384,5 +384,5 @@ class TestSlicedResult:
         # columns 1 and 2 of a 4x4 column-major block are addresses 4..11
         assert 'memset(out + 4, 0, 8 * sizeof(double));' in body
         assert 'memset(out, ' not in body
-        assert 'out[4] = (1.0) * (v[0]);' in body
-        assert 'out[8] = (1.0) * (v[1]);' in body
+        assert 'out[4] = 1.0 * v[0];' in body
+        assert 'out[8] = 1.0 * v[1];' in body

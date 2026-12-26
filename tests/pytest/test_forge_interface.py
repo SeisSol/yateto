@@ -10,13 +10,15 @@ import io
 
 import pytest
 
+from yateto import aspp, ir
 from yateto.arch import useArchitectureIdentifiedBy
-from yateto.codegen import fused_gemms
+from yateto.ast.indices import Indices
 from yateto.codegen.code import Cpp
 from yateto.codegen.common import BatchedOperationsAux
-from yateto.codegen.factory import OptimizedKernelFactory
-from yateto.memory import MemoryLayout
-from yateto.type import AddressingMode
+from yateto.codegen.fused_gemms import chain
+from yateto.description import IndexedTensorDescription
+from yateto.memory import DenseMemoryLayout, MemoryLayout
+from yateto.type import AddressingMode, Datatype
 
 
 class Term:
@@ -47,32 +49,39 @@ class TestForgeAddressing:
 
 
 class TestFusedGemmsDescription:
-    """The factory describes a chain of GEMMs the way the generators iterate it."""
+    """A chain of GEMMs is described the way the generators iterate it."""
 
-    def test_the_factory_builds_a_description_the_generator_can_read(self, monkeypatch):
+    def test_the_generator_gets_the_products_as_they_are_stated(self, monkeypatch):
         seen = {}
 
         class Generator:
-            def __init__(self, descr):
-                seen['descr'] = descr
-
-            def generate(self, cpp, routineCache, gemm_cfg):
+            def generate(self, cpp, routineCache):
                 return 0
 
-        monkeypatch.setattr(fused_gemms, 'generator',
-                            lambda arch, descr, gemm_cfg, target, attrs=None: Generator(descr))
+        def generator(arch, descr, gemm_cfg, target, attrs=None):
+            seen['descr'] = descr
+            return Generator()
+
+        monkeypatch.setattr(chain, 'available', lambda gemm_cfg, target: True)
+        monkeypatch.setattr(chain, 'generator', generator)
+
+        def operand(name, indices, temporary=False):
+            return IndexedTensorDescription(name, Indices(indices, (4, 4)), DenseMemoryLayout((4, 4)),
+                                            aspp.dense((4, 4)), is_temporary=temporary, datatype=Datatype.F64)
+
+        def product(result, left, right, **kwargs):
+            return ir.LoopOverGEMM(result, [left, right], generator=Generator(), **kwargs)
 
         arch = useArchitectureIdentifiedBy('dhsw', 'dsm_86', 'cuda')
-        factory = OptimizedKernelFactory(Cpp(io.StringIO()), arch, 'gpu')
-        node, result, arguments = object(), object(), ['C', 'A', 'B']
-        # fused actions carry one guard per GEMM
-        assert factory.create_FusedGEMMs(node, result, arguments, [True], [False], [1.0],
-                                         None, None, None) == 0
-
-        descr = seen['descr']
-        assert descr.node is node and descr.result is result
-        assert descr.args == arguments
-        assert descr.add == [False] and descr.scalar == [1.0]
+        T = operand('_tmp0', 'il', temporary=True)
+        first = product(T, operand('A', 'ik'), operand('B', 'kl'))
+        last = product(operand('D', 'ij'), T, operand('C', 'lj'), alpha=2.0, add=True)
+        region = chain.fuseChains(ir.Region([first, last]), arch, None, 'gpu')
+        fused, = region
+        assert isinstance(fused, ir.FusedGEMMs)
+        assert list(seen['descr']) == [first, last] and seen['descr'].last is last
+        assert seen['descr'].datatype == Datatype.F64
+        assert fused.result.name == 'D' and fused.add and fused.alpha == 2.0
 
 
 class TestGemmForgeFactors:
@@ -128,7 +137,7 @@ class TestGemmForgeFactors:
         A, B, C = (Tensor(name, (8, 8)) for name in 'ABC')
         kernel = Kernel('k', statement(A, B, C), target='gpu')
         kernel.prepareUntilUnitTest(arch)
-        kernel.prepareUntilCodeGen(BoundingBoxCostEstimator, False, True)
+        kernel.prepareUntilCodeGen(BoundingBoxCostEstimator, productsAsGemms=True)
         outline = OptimizedKernelGenerator(arch, RoutineCache(), DataCache(), {}).generateKernelOutline(
             kernel.nonZeroFlops, kernel.cfg, GeneratorCollection([GemmForge(arch)]), 'gpu')
         return next(line for line in outline.function.splitlines() if 'gemm_alpha' in line).strip()

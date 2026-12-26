@@ -13,15 +13,16 @@ replaced by one that records what it is asked to generate.
 
 import pytest
 
-from yateto import Scalar, Tensor
+from yateto import Scalar, Tensor, ir
 from yateto.arch import useArchitectureIdentifiedBy
 from yateto.ast.cost import BoundingBoxCostEstimator, FusedGemmsBoundingBoxCostEstimator, ProductsAsGemms
 from yateto.ast.indices import Range
-from yateto.ast.node import FusedGEMMs
-from yateto.codegen import gemm
+from yateto.codegen import copyscaleadd, gemm
 from yateto.codegen.cache import RoutineCache
 from yateto.codegen.common import BatchedOperationsAux
 from yateto.codegen.datacache import DataCache
+from yateto.codegen.factory import OptimizedKernelFactory
+from yateto.codegen.fused_gemms import chain
 from yateto.codegen.visitor import OptimizedKernelGenerator
 from yateto.gemm_configuration import GeneratorCollection
 from yateto.generator import Kernel
@@ -35,10 +36,10 @@ def device():
   MemoryLayout.DEFAULT_ALIGNMENT_ARCH = None
 
 
-def prepare(arch, statements, estimator=BoundingBoxCostEstimator, fused=False, productsAsGemms=True):
+def prepare(arch, statements, estimator=BoundingBoxCostEstimator, productsAsGemms=True):
   kernel = Kernel('k', statements, target='gpu')
   kernel.prepareUntilUnitTest(arch)
-  kernel.prepareUntilCodeGen(estimator, fused, productsAsGemms)
+  kernel.prepareUntilCodeGen(estimator, productsAsGemms)
   return kernel
 
 
@@ -211,11 +212,21 @@ class TestChains:
 
   N = 8
 
+  @pytest.fixture(autouse=True)
+  def chainforge(self, monkeypatch):
+    for generators in (gemm, copyscaleadd):
+      monkeypatch.setattr(generators, 'generator', lambda *args: None)
+    monkeypatch.setattr(chain, 'available', lambda gemm_cfg, target: target == 'gpu')
+    monkeypatch.setattr(chain, 'generator', lambda *args: None)
+
   def chains(self, device, statements):
-    kernel = prepare(device, statements, fused=True)
-    return [[str(child) for child in pp.action.term.node.get_children()]
-            for pp in kernel.cfg
-            if pp.action and pp.action.isRHSExpression() and isinstance(pp.action.term.node, FusedGEMMs)]
+    kernel = prepare(device, statements)
+    factory = OptimizedKernelFactory(None, device, 'gpu')
+    region = OptimizedKernelGenerator(device, RoutineCache(), DataCache(), {}).build(
+      kernel.cfg, factory, RoutineCache(), GeneratorCollection([]))
+    factory.chain(region, GeneratorCollection([]))
+    return [[statement.result.name for statement in op.statements]
+            for op in region.walk() if isinstance(op, ir.FusedGEMMs)]
 
   def tensors(self, *names, temporary=()):
     return [Tensor(name, (self.N, self.N), temporary=name in temporary) for name in names]

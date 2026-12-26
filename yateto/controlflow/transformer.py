@@ -1,67 +1,72 @@
 from .graph import *
-from collections import deque
-from ..ast.node import LoopOverGEMM
-from .fused_gemm_automata import Context as FusedGemmsContext, readsAfter
 
 
-class MergeScalarMultiplications(object):
-  def visit(self, cfg):
-    n = len(cfg)-1
-    i = 1
-    while i < n:
-      ua = cfg[i].action
-      if ua.isRHSVariable() and not ua.isCompound() and ua.scalar is not None:
-        va = cfg[i-1].action
-        if va.isRHSExpression() and not va.isCompound() and ua.term == va.result:
-          va.scalar = ua.scalar
-          va.result = ua.result
-          # the merged action now performs ua's store, so it inherits ua's guard
-          va.condition = va.getGuard() & ua.getGuard()
-          del cfg[i]
-          i -= 1
-          n -= 1
-      i += 1
-    return cfg
+def _blocks(cfg):
+  """The runs of statements that run together.
 
-class LivenessAnalysis(object):
-  """Which variables hold a value at a program point that is still needed.
-
-  What a kernel writes into a tensor it was given is its result, so that is
-  live past the last action. A tensor the kernel has read for the last time is
-  free to be overwritten only if it is not one of those: SubstituteForward
-  computes in it instead of in a copy.
+  Two statements under different guards never run in the same case, so
+  nothing one of them writes is something the other may be rewritten to read.
+  Standing next to each other is not what makes two statements a pair; running
+  at all in the same case is.
   """
-  def visit(self, cfg):
-    results = [pp.action.result.viewed() for pp in cfg[:-1]]
-    cfg[-1].live = LiveSet({var: Guard.always() for var in results if var.isGlobal()})
-    for i in reversed(range(len(cfg)-1)):
-      cfg[i].live = self._before(cfg[i].action, cfg[i+1].live)
-    return cfg
+  block = []
+  for statement in cfg:
+    if block and block[-1].getGuard() != statement.getGuard():
+      yield block
+      block = []
+    block.append(statement)
+  if block:
+    yield block
 
-  def update(self, cfg, first, last):
-    """The analysis after the actions from `first` to `last` have been replaced.
 
-    Nothing changes behind them, and before them only up to the first action
-    that sees the same as it did. A long kernel has thousands of actions, and
-    about as many substitutions that reach over a few of them each.
+def liveAtTheEnd(cfg):
+  """What is needed once the kernel is done.
 
-    This holds as long as the results of the kernel stay the same. The new
-    actions may add one, which is looked after here. They must not take one
-    away: a substitution replaces temporaries only.
+  What a kernel writes into a tensor it was given is its result. A tensor the
+  kernel has read for the last time is free to be overwritten only if it is
+  not one of those: SubstituteForward computes in it instead of in a copy.
+  """
+  results = {action.result.viewed() for action in cfg}
+  return LiveSet({var: Guard.always() for var in results if var.isGlobal()})
+
+
+class Liveness(object):
+  """Which variables hold a value that is still needed, statement by statement.
+
+  `live[i]` is what is live before the statement at `i`, and the entry behind
+  the last statement is what is live once all of them have run: the results of
+  the kernel, and what the statements after these ones read.
+  """
+
+  def __init__(self, cfg, after):
+    self._cfg = cfg
+    self.live = [None] * len(cfg) + [after]
+    for i in reversed(range(len(cfg))):
+      self.live[i] = self._before(cfg[i], self.live[i+1])
+
+  def update(self, first, last):
+    """The analysis after the statements from `first` to `last` have been
+    replaced.
+
+    Nothing changes behind them, and before them only up to the first
+    statement that sees the same as it did. A long kernel has thousands of
+    statements, and about as many substitutions that reach over a few of them
+    each.
     """
-    written = [cfg[i].action.result.viewed() for i in range(first, last+1)]
-    if any(var.isGlobal() and var not in cfg[-1].live for var in written):
-      return self.visit(cfg)
     for i in reversed(range(last+1)):
-      live = self._before(cfg[i].action, cfg[i+1].live)
-      if i < first and live == cfg[i].live:
+      live = self._before(self._cfg[i], self.live[i+1])
+      if i < first and live == self.live[i]:
         break
-      cfg[i].live = live
-    return cfg
+      self.live[i] = live
+
+  def dropped(self, position):
+    """The analysis after the statement at `position` has been taken away."""
+    del self.live[position]
+    self.update(position, position - 1)
 
   @staticmethod
   def _before(action, live):
-    """What is live before an action, given what is live after it."""
+    """What is live before a statement, given what is live after it."""
     guard = action.getGuard()
     live = live - {action.result: guard}
     live = live | {var: guard for var in action.variables()}
@@ -69,100 +74,246 @@ class LivenessAnalysis(object):
     # live regardless of the outcome
     return live | {var: Guard.always() for var in action.guardVariables()}
 
-def _guardsCompatible(cfg, rng, definition):
-  """Every touched action must run at least as restrictively as `definition`.
 
-  Otherwise the substituted variable may be read where it was never written.
+def liveness(cfg):
+  """Per position, which variables are live before the statement standing there.
+
+  One entry more than there are statements: the last says what is live once
+  the kernel is done.
   """
-  return all(cfg[j].action.getGuard().implies(definition) for j in rng)
+  return Liveness(cfg, liveAtTheEnd(cfg)).live
+
+
+class GraphPass(object):
+  """A rewrite of the graph, and how much of it there was.
+
+  Worth counting, because a pass that never rewrites anything is one the
+  others have taken over -- and moving such a pass anywhere is moving
+  nothing.
+  """
+
+  def __init__(self):
+    self.rewrites = 0
+
+  def visit(self, region):
+    """Rewrite each run of statements that runs together, and nothing across.
+
+    The last run first: what a run may do with a variable depends on who reads
+    it afterwards, which is settled once the runs behind it are.
+    """
+    after = liveAtTheEnd(region.ops)
+    rewritten = []
+    for block in reversed(list(_blocks(region.ops))):
+      block, after = self.rewriteBefore(block, after)
+      rewritten = block + rewritten
+    region.ops[:] = rewritten
+    return region
+
+  def rewriteBefore(self, block, after):
+    """The run, rewritten, and what is live before it, given what is live
+    behind it. A pass that asks for neither hands the latter through."""
+    return self.rewrite(block), after
+
+
+class LivenessPass(GraphPass):
+  """A rewrite that asks who still needs a value."""
+
+  def rewriteBefore(self, block, after):
+    analysis = Liveness(block, after)
+    return self.rewrite(block, analysis), analysis.live[0]
+
+
+class MergeScalarMultiplications(LivenessPass):
+  def rewrite(self, cfg, analysis):
+    i = 1
+    while i < len(cfg):
+      ua = cfg[i]
+      if ua.isCopy() and not ua.isCompound() and ua.scalar is not None:
+        va = cfg[i-1]
+        if not va.isCopy() and not va.isCompound() and ua.copied() == va.result \
+           and ua.result.datatype == va.result.datatype \
+           and (va.result, ua.getGuard()) not in analysis.live[i+1]:
+          va.scalar = ua.scalar
+          va.result = ua.result
+          # no guard to inherit: the two stand in one run, so they run in one
+          # case, and that is the case the merged statement runs in
+          self.rewrites += 1
+          del cfg[i]
+          analysis.dropped(i)
+          analysis.update(i-1, i-1)
+          i -= 1
+      i += 1
+    return cfg
+
+
+def maySubstitute(statement, when, by, result=True, term=True):
+  """Whether `when` may be read from `by` in this statement.
+
+  Rewriting a statement is the business of whoever rewrites it, and so is
+  asking whether it may be: what comes out has to be a statement that stands
+  up, and that is what is asked, of what would come out.
+
+  Between two datatypes a copy is a conversion, and that is not one to leave
+  out: whoever reads the copy counts on the values it holds.
+  """
+  if when.datatype != by.datatype:
+    return False
+  operands = [operand.substituted(when, by) for operand in statement.operands]
+  layouts = [operand.memoryLayout for operand in operands]
+  readable = all(layouts[i].isCompatible(operand.eqspp)
+                 for i, operand in enumerate(statement.operands)) \
+             and statement.mayReadOperands(layouts)
+  writable = statement.result.maySubstitute(when, by)
+
+  rsubs = statement.result.moved(when, by) if result else statement.result
+
+  # asked of the statement as it stands: what decides whether its value fits a
+  # destination -- the indices it is stated over and the entries it has values
+  # at -- is not what a substitution changes
+  return (not term or readable) and (not result or writable) \
+     and statement.resultCompatible(rsubs)
+
+
+def substituted(statement, when, by, result=True, term=True):
+  """The statement with `when` read from `by`.
+
+  The guard is untouched. Redirecting a write target used to conjoin the guard
+  of whoever the target belongs to, and a pass reaches only within one run of
+  statements that run together, so the two are the same guard and conjoining
+  them is conjoining one with itself.
+  """
+  rsubs = statement.result.moved(when, by) if result else statement.result
+  operands = [operand.substituted(when, by) for operand in statement.operands] \
+             if term else statement.operands
+  return ProgramAction(statement.kind, rsubs, operands, statement.indices,
+                       statement.eqspp, statement.add, statement.scalar,
+                       statement.condition,
+                       **{name: getattr(statement, name)
+                          for name in ProgramAction._FACTS})
+
+
+def _dropEmptied(cfg, positions, analysis):
+  """Drop the statements a substitution has just left saying nothing.
+
+  Substituting a variable by the one it was copied from turns the copy into
+  ``x = x``, and that is not a statement -- it is what is left where one was.
+  So does it turn the statement that copies the sum of an update in place back
+  to where it came from. Dropped by whoever made it, so that no other pass
+  ever reasons about a graph holding one: something that writes and reads the
+  same name in one step is a shape none of them is written for.
+
+  One stays where it is all there is to say about a tensor of the caller,
+  who hands it over all the same.
+
+  Returns the positions that held one, the last first.
+  """
+  dropped = []
+  for position in sorted(positions, reverse=True):
+    action = cfg[position]
+    if not action.isCompound() and action.isCopy() \
+       and action.result == action.copied() and action.hasTrivialScalar() \
+       and (action.result.isLocal()
+            or any(_mentions(other, action.result) for other in cfg if other is not action)):
+      del cfg[position]
+      analysis.dropped(position)
+      dropped.append(position)
+  return dropped
+
 
 def _mentions(action, variable):
-  """Whether an action reads or writes a variable."""
+  """Whether a statement reads or writes a variable."""
   return action.result.viewed() == variable.viewed() or variable.viewed() in action.variables()
 
-class SubstituteForward(object):
-  def visit(self, cfg):
-    n = len(cfg)-1
-    for i in range(n):
-      ua = cfg[i].action
-      v = cfg[i+1]
+
+def _writesBefore(cfg, variable, first, last):
+  """Whether a variable gets another value from the statement at `first` on,
+  up to the one at `last`, which may be the copy back into it."""
+  return any(cfg[j].result.viewed() == variable.viewed() for j in range(first, last)) \
+    or (last >= first and cfg[last].result.viewed() == variable.viewed() and not cfg[last].isCopy())
+
+
+class SubstituteForward(LivenessPass):
+  def rewrite(self, cfg, analysis):
+    i = 0
+    while i < len(cfg):
+      n = len(cfg)
+      ua = cfg[i]
 
       if not ua.isCompound() \
-          and ua.isRHSVariable() \
-          and ua.term.writable \
+          and ua.isCopy() \
+          and ua.copied().writable \
           and ua.result.isLocal() \
-          and (ua.term, ua.getGuard()) not in v.live \
-          and (ua.hasTrivialScalar() or ua.term.isLocal()):
+          and (ua.copied(), ua.getGuard()) not in analysis.live[i+1] \
+          and (ua.result, ua.getGuard()) not in analysis.live[-1] \
+          and (ua.hasTrivialScalar() or ua.copied().isLocal()):
 
+        # (nothing outside of this run of statements reads the copy)
         when = ua.result
-        by = ua.term
-        touched = [j for j in range(i, n) if _mentions(cfg[j].action, when)]
-        maySubs = all(cfg[j].action.maySubstitute(when, by) for j in touched) \
-                  and _guardsCompatible(cfg, range(i, n), ua.getGuard())
-        if maySubs:
-          for j in range(i, n):
+        by = ua.copied()
+        touched = [j for j in range(i, n) if _mentions(cfg[j], when)]
+        if not _writesBefore(cfg, by, i+1, touched[-1]) \
+           and all(maySubstitute(cfg[j], when, by) for j in touched):
+          for j in touched:
             # a read substitution; the downstream guards stay as they are
-            cfg[j].action = cfg[j].action.substituted(when, by)
-          cfg = LivenessAnalysis().update(cfg, i, touched[-1])
+            cfg[j] = substituted(cfg[j], when, by)
+          self.rewrites += 1
+          analysis.update(i, touched[-1])
+          if i in _dropEmptied(cfg, touched, analysis):
+            # what stands here now is the next statement, not the one after it
+            continue
+      i += 1
 
     return cfg
 
-class SubstituteBackward(object):
-  def visit(self, cfg):
-    n = len(cfg)-1
-    for i in reversed(range(n)):
-      va = cfg[i].action
-      if not va.isCompound() and va.isRHSVariable() and va.term.isLocal():
+class SubstituteBackward(LivenessPass):
+  def rewrite(self, cfg, analysis):
+    for i in reversed(range(len(cfg))):
+      if i >= len(cfg):
+        continue
+      va = cfg[i]
+      if not va.isCompound() and va.isCopy() and va.copied().isLocal() \
+         and (va.copied(), va.getGuard()) not in analysis.live[i+1]:
         by = va.result
         found = -1
         for j in range(i):
-          u = cfg[j]
-          if (by, va.getGuard()) not in u.live and not u.action.isCompound() and u.action.result == va.term:
+          if (by, va.getGuard()) not in analysis.live[j] and not cfg[j].isCompound() \
+             and cfg[j].result == va.copied():
             found = j
             break
         if found >= 0:
-          when = cfg[found].action.result
-          maySubs = cfg[found].action.maySubstitute(when, by, term=False) \
-                    and all([cfg[j].action.maySubstitute(when, by) for j in range(found+1,i+1)]) \
-                    and _guardsCompatible(cfg, range(found, i+1), va.getGuard())
+          when = cfg[found].result
+          maySubs = maySubstitute(cfg[found], when, by, term=False) \
+                    and not any(_mentions(cfg[j], by) for j in range(found+1,i)) \
+                    and all([maySubstitute(cfg[j], when, by) for j in range(found+1,i+1)])
           if maySubs:
             # only the producing action changes its write target and hence
             # inherits va's guard; the remaining ones merely read `by`
-            cfg[found].action = cfg[found].action.substituted(when, by, va.getGuard(), term=False)
-            for j in range(found+1,i+1):
-              cfg[j].action = cfg[j].action.substituted(when, by)
-            cfg = LivenessAnalysis().update(cfg, found, i)
+            cfg[found] = substituted(cfg[found], when, by, term=False)
+            touched = [j for j in range(found+1,i+1) if _mentions(cfg[j], when)]
+            for j in touched:
+              cfg[j] = substituted(cfg[j], when, by)
+            self.rewrites += 1
+            analysis.update(found, i)
+            _dropEmptied(cfg, touched, analysis)
     return cfg
 
-class RemoveEmptyStatements(object):
-  def visit(self, cfg):
-    n = len(cfg)-1
+class MergeActions(LivenessPass):
+  def rewrite(self, cfg, analysis):
+    n = len(cfg)
     i = 0
     while i < n:
-      ua = cfg[i].action
-      if not ua.isCompound() and ua.isRHSVariable() and ua.result == ua.term and ua.hasTrivialScalar():
-        del cfg[i]
-        n -= 1
-      else:
-        i += 1
-    return cfg
-
-class MergeActions(object):
-  def visit(self, cfg):
-    n = len(cfg)-1
-    i = 0
-    while i < n:
-      ua = cfg[i].action
+      ua = cfg[i]
       if not ua.isCompound():
         found = -1
         V = ua.allVariables()
         for j in range(i+1,n):
-          va = cfg[j].action
-          if va.isRHSVariable() \
-              and ua.result == va.term \
+          va = cfg[j]
+          if va.isCopy() \
+              and ua.result == va.copied() \
               and va.result not in V \
               and (ua.hasTrivialScalar() or va.hasTrivialScalar()) \
-              and ua.result.isLocal():
+              and ua.result.isLocal() \
+              and (ua.result, va.getGuard()) not in analysis.live[j+1]:
             found = j
             break
           elif ua.result in va.allVariables() or ua.result == va.result:
@@ -170,82 +321,17 @@ class MergeActions(object):
           else:
             V = V | va.allVariables() | {va.result}
         if found >= 0:
-          va = cfg[found].action
-          if ua.maySubstitute(ua.result, va.result, term=False):
+          va = cfg[found]
+          if maySubstitute(ua, ua.result, va.result, term=False):
             # this action's write target becomes va's, so it inherits va's guard
-            cfg[i].action = ua.substituted(ua.result, va.result, va.getGuard(), term=False)
-            cfg[i].action.add = va.add
+            cfg[i] = substituted(ua, ua.result, va.result, term=False)
+            cfg[i].add = va.add
             if not va.hasTrivialScalar():
-              cfg[i].action.scalar = va.scalar
+              cfg[i].scalar = va.scalar
+            self.rewrites += 1
             del cfg[found]
+            analysis.dropped(found)
+            analysis.update(i, i)
             n -= 1
       i += 1
-    return LivenessAnalysis().visit(cfg)
-
-class DetermineLocalInitialization(object):
-  def visit(self, cfg):
-    numBuffers = 0
-    usedBuffers = dict()
-    freeBuffers = deque()
-    bufferSize = dict()
-
-    for pp in cfg:
-      pp.initBuffer = dict()
-      pp.bufferMap = dict()
-
-    n = len(cfg)
-    for i in range(n-1):
-      ua = cfg[i].action
-      # assign buffer
-      if ua and not ua.isCompound() and not ua.result.isGlobal():
-        # The buffer belongs to the variable, not to the window a store
-        # writes: the windows of one temporary are parts of one buffer.
-        local = ua.result.viewed()
-        if local in usedBuffers:
-          buf = usedBuffers[local]
-        elif len(freeBuffers) > 0:
-          buf = freeBuffers.pop()
-        else:
-          buf = numBuffers
-          numBuffers += 1
-        cfg[i].bufferMap[local] = buf
-        usedBuffers[local] = buf
-
-        # size in bytes
-        datatype = ua.result.datatype
-        assert datatype is not None, \
-          f'No datatype deduced for {ua.result}; run SetDatatype before the code generator.'
-        size = ua.result.viewed().memoryLayout().storage().requiredReals() * datatype.size()
-        if buf in bufferSize:
-          bufferSize[buf] = max(bufferSize[buf], size)
-        else:
-          bufferSize[buf] = size
-
-      # free buffers
-      # NOTE: in name order. The difference of two sets enumerates in hash
-      #       order, which PYTHONHASHSEED varies between runs, and the order
-      #       in which buffers go back on the free list decides which
-      #       temporary gets which buffer -- and so how large each is.
-      free = cfg[i].live.variables() - cfg[i+1].live.variables()
-      for local in sorted(free, key=str):
-        # warning: local.isLocal() check is suboptimal (but currently good enough)
-        # refactor liveness for better results
-        if local.isLocal():
-          if local in usedBuffers:
-            freeBuffers.appendleft(usedBuffers.pop(local))
-
-    if len(cfg) > 0:
-      cfg[0].initBuffer = bufferSize
-    return cfg
-
-
-class FindFusedGemms(object):
-  def visit(self, cfg):
-    context = FusedGemmsContext.get_finite_automata(readsAfter(cfg))
-    try:
-      for pp in cfg:
-        context.process(pp)
-      cfg = context.get_cfg()
-    except Exception as err:
-      print(f'Warning: {err}')
     return cfg

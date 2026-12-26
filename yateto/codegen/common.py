@@ -1,193 +1,17 @@
 from __future__ import annotations
 
-import contextlib
 from .. import aspp
 from ..type import AddressingMode, Datatype, ElementAddressing
 from ..ast.indices import BoundingBox, Range
-from ..ast.log import splitByDistance
 from ..memory import MemoryLayoutView
+from ..description import (TensorDescription, IndexedTensorDescription, isImmediate,
+                           immediateByAddress, immediateValue)
+from .. import ir
+from ..ir import INDEX_PREFIX, scaleFactor
 from .tiny_tensor_language import Dump, Function, ScalarType, IntegerType, FloatingType, MemrefType, GroupType, IntImmValue, FloatImmValue, DYNAMIC, SubviewInst, LoadInst
+import contextlib
 import hashlib
 
-class TensorDescription(object):
-  def __init__(self, name, memoryLayout, eqspp, is_compute_constant=False, is_temporary=False, values=None, datatype=None, addressing=None, immediate=None, attrs=None):
-    """
-
-    Args:
-      name (str): tensor's symbol name
-      memoryLayout:
-      eqspp:
-      is_compute_constant (bool): if true then sparsity patterns and numerical values of tensor
-          elements are known at compile time
-      is_temporary (bool): if true then the description is for a temporary tensor which
-          usually results from a result of an intermediate computation
-      values (Union[np.ndarray, None]): the values of the compute_constant tensor, if they are known at compile time
-      datatype (Datatype): the datatype of the tensor elements
-      addressing (AddressingMode): the addressing mode for the tensor
-      immediate (Union[list, None]): for an operand whose numbers are written
-          into the code, the numbers by the address the layout gives them
-      attrs (Union[TensorAttributes, None]): what the caller states about the
-          tensor's data; None for an intermediate result, which has no tensor
-          to state anything
-    """
-    self.name = name
-    self.memoryLayout = memoryLayout
-    self.eqspp = eqspp
-    self.is_compute_constant = is_compute_constant
-    self.is_temporary = is_temporary
-    self.values = values
-    self.datatype = datatype
-    self.addressing = addressing
-    self.immediate = immediate
-    self.attrs = attrs
-
-  @classmethod
-  def fromNode(cls, name, node):
-    return cls(name, node.memoryLayout(), node.eqspp())
-
-  @staticmethod
-  def attributesOf(var):
-    """The attributes of the tensor a variable names, or None.
-
-    Asked of the variable rather than of the node it stands for. The two
-    differ for a result: the node is an operation, with no tensor to ask,
-    while the variable written is the tensor named -- and every occurrence of
-    one name has to be described alike, the one that writes it included.
-    """
-    tensor = getattr(var, 'tensor', None)
-    return None if tensor is None else tensor.attributes()
-
-class IndexedTensorDescription(TensorDescription):
-  def __init__(self, name, indices, memoryLayout, eqspp, is_compute_constant=False, is_temporary=False, values=None, datatype=None, addressing=None, attrs=None):
-    super().__init__(name, memoryLayout, eqspp, is_compute_constant, is_temporary, values, datatype, addressing, attrs=attrs)
-    self.indices = indices
-
-  @classmethod
-  def fromNode(cls, var, node):
-    baseNode = node.viewed()
-    datatype = baseNode.datatype
-
-    is_const = False
-    values = None
-    addressing = None
-
-    if hasattr(baseNode, 'tensor'):
-      is_const = baseNode.tensor.is_compute_constant()
-      if is_const:
-        values = baseNode.tensor.values()
-      addressing = baseNode.tensor.addressing
-    elif getattr(var, 'tensor', None) is not None:
-      # The node is the operation computing `var`, not a read of a tensor:
-      # the result is addressed as the tensor it is written into, which is
-      # what `fromVar` says for that tensor's every other occurrence. Left
-      # to be deduced here, a result stating its mode was described twice,
-      # differently, and the export refused it.
-      addressing = var.tensor.addressing
-    return cls(str(var), node.indices, var.memoryLayout(), node.eqspp(), is_const, var.is_temporary, values, datatype, addressing,
-               attrs=cls.attributesOf(var))
-
-  @classmethod
-  def fromVar(cls, var, indices):
-    datatype = var.datatype
-
-    is_const = False
-    values = None
-    addressing = None
-    if hasattr(var, 'tensor'):
-      if var.tensor is not None:
-        is_const = var.tensor.is_compute_constant()
-        if is_const:
-          values = var.tensor.values()
-        addressing = var.tensor.addressing
-    return cls(str(var), indices, var.memoryLayout(), var.eqspp(), is_const, var.is_temporary, values, datatype, addressing,
-               attrs=cls.attributesOf(var))
-
-def hasStorage(term):
-  """Whether an operand is read through its memory layout.
-
-  An operand that states no mode gets one of the memory modes deduced for
-  it, and all of them are storage, so the question is answerable without
-  deducing which one.
-  """
-  return term.addressing is None or term.addressing.hasStorage()
-
-
-def isImmediate(term):
-  """Whether the generated code has to spell this operand's data out."""
-  return term.addressing is not None and not term.addressing.isPassedAsArgument()
-
-
-def immediateValue(term, entry):
-  """The number an immediate operand holds at `entry`.
-
-  The entry is in the operand's own index space, which is the tensor's own
-  only where the operand is not a slice; a view knows the shift it imposes
-  and is asked for it. An entry the values do not mention is one the
-  sparsity pattern excludes, and answers zero.
-  """
-  layout = term.memoryLayout
-  while isinstance(layout, MemoryLayoutView):
-    entry = layout.relidx(entry)
-    layout = layout.base
-  return term.values.get(tuple(entry), 0)
-
-
-def immediateByAddress(term):
-  """An immediate operand's numbers, indexed by the address its layout gives.
-
-  What a generator that forms addresses can look an immediate operand up by:
-  it computes the address it would have read and takes the number found
-  there. A slice shares the addresses of the tensor it is cut from, and the
-  values are keyed by that tensor's entries, so the tensor's own layout packs
-  them.
-  """
-  layout = term.memoryLayout
-  while isinstance(layout, MemoryLayoutView):
-    layout = layout.base
-  return layout.pack(term.values)
-
-
-def operand(term):
-  """How the generated code reads an operand.
-
-  A by-value operand is the value itself: it has a name in the kernel's
-  signature and no storage to address. Everything else is read through its
-  memory layout.
-  """
-  if not hasStorage(term):
-    return term.name
-  return f'{term.name}[{term.memoryLayout.addressString(term.indices)}]'
-
-
-def scaleFactor(datatype, alpha):
-  """Spell a scale factor in the result's datatype.
-
-  A number becomes a literal of that type; a named scalar is a kernel argument
-  and is emitted by name, since it already carries its own type.
-
-  Writing the factor in the result's type is what keeps an int32 result from
-  being multiplied by a double literal, but it only works while the type can
-  hold the factor. It cannot always: every non-zero number is `true`, so a
-  boolean result silently scales by one, and an integer one truncates. Neither
-  is a scaling, so neither is written.
-  """
-  if not isinstance(alpha, (int, float)):
-    return str(alpha)
-  if datatype.isBool() and alpha != 1:
-    raise ValueError(
-      f'Cannot scale a {datatype} result by {alpha}: every non-zero factor is '
-      f'the same boolean, so the factor would be lost. Cast the result to a '
-      f'numeric type before scaling it.')
-  if datatype.isInteger() and alpha != int(alpha):
-    raise ValueError(
-      f'Cannot scale a {datatype} result by {alpha}: the factor is not whole '
-      f'and writing it in the result\'s type would truncate it. Cast the '
-      f'result to a floating type before scaling it.')
-  return datatype.literal(alpha)
-
-# The prefix forLoops() puts in front of its loop variables. Any generator that
-# emits its own loops into the same scope has to use it as well.
-INDEX_PREFIX = '_'
 
 @contextlib.contextmanager
 def hoisted(cpp, datatype, value, name):
@@ -264,6 +88,9 @@ def testLoopRangesEqual(A, B):
   return all([A[index] == B[index] for index in overlap])
 
 def testLoopRangesAContainedInB(A, B):
+  if any(rng.size() == 0 for rng in A.values()):
+    # there is no entry at all, hence none outside
+    return True
   overlap = A.keys() & B.keys()
   return all([A[index] in B[index] for index in overlap])
 
@@ -272,29 +99,6 @@ def boundingBoxFromLoopRanges(indices, loopRanges):
 
 def reduceSpp(spp, sourceIndices, targetIndices, fixedIndices):
   return spp.indexSum(sourceIndices, targetIndices, fixedIndices)
-
-def zeroFill(cpp, name, memoryLayout, datatype, writeBB=None):
-  """Zero what a statement is about to write, except the box it writes itself.
-
-  A view is a window into a tensor that other statements write as well. The
-  statement owns the window and nothing else, so the window is what it
-  clears: the whole of the tensor would take the neighbours with it -- and a
-  view has no size of its own to clear it by.
-  """
-  if writeBB:
-    addresses = sorted(memoryLayout.notWrittenAddresses(writeBB))
-  elif isinstance(memoryLayout, MemoryLayoutView):
-    addresses = memoryLayout.addressesIn()
-  else:
-    cpp.memset(name, memoryLayout.requiredReals(), datatype.ctype())
-    return
-  for region in splitByDistance(addresses) if addresses else []:
-    m, M = min(region), max(region)
-    cpp.memset(f'{name} + {m}', M-m+1, datatype.ctype())
-
-def initializeWithZero(cpp, result: TensorDescription, writeBB = None):
-  zeroFill(cpp, result.name, result.memoryLayout, result.datatype, writeBB)
-
 
 class KernelAttributes:
   """Switches the caller sets on one kernel at ``Generator.add`` time.

@@ -146,8 +146,8 @@ class TestScalingLowering:
         A, C = quantities['matrix'], Tensor('C', (N, N))
         kernel = Kernel('k', C['ij'] <= 2.0 * A['ij'])
         kernel.prepareUntilUnitTest(arch)
-        kernel.prepareUntilCodeGen(BoundingBoxCostEstimator, enableFusedGemm=False)
-        scalars = [pp.action.scalar for pp in kernel.cfg if pp.action is not None]
+        kernel.prepareUntilCodeGen(BoundingBoxCostEstimator)
+        scalars = [action.scalar for action in kernel.cfg]
         assert 2.0 in scalars
 
     def test_a_scalar_cannot_be_written(self, quantities):
@@ -179,14 +179,14 @@ class TestScalingSemantics:
         A, C = quantities['matrix'], Tensor('C', (N, N))
         kernel = Kernel('k', C['ij'] <= -A['ij'])
         kernel.prepareUntilUnitTest(arch)
-        kernel.prepareUntilCodeGen(BoundingBoxCostEstimator, enableFusedGemm=False)
+        kernel.prepareUntilCodeGen(BoundingBoxCostEstimator)
         assert kernel.nonZeroFlops == 0
 
     def test_a_general_factor_is_not_free(self, arch, quantities):
         A, C = quantities['matrix'], Tensor('C', (N, N))
         kernel = Kernel('k', C['ij'] <= 2.0 * A['ij'])
         kernel.prepareUntilUnitTest(arch)
-        kernel.prepareUntilCodeGen(BoundingBoxCostEstimator, enableFusedGemm=False)
+        kernel.prepareUntilCodeGen(BoundingBoxCostEstimator)
         assert kernel.nonZeroFlops > 0
 
     def test_scaling_a_product_keeps_the_product(self, quantities):
@@ -290,9 +290,11 @@ class TestScaledOperations:
         """`*` binds tighter than `+`, `&`, `|`, `^` and every comparison."""
         import yateto.functions as yf
         A = Tensor('A', (N, N))
+        B = Tensor('B', (N, N))
         C = Tensor('C', (N, N))
-        code = self._emit([C['ij'] <= 2.0 * yf.add(A['ij'], A['ij'])])
-        assert '2.0 * ((' in code
+        code = self._emit([C['ij'] <= 2.0 * yf.add(A['ij'], B['ij'])])
+        entry = lambda name: f'{name}[1*_i + {N}*_j]'
+        assert f"2.0 * ({entry('A')} + {entry('B')})" in code
 
     def test_a_boolean_result_is_not_scaled(self):
         """Every non-zero factor is the same boolean, so it would be lost."""

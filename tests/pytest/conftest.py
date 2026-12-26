@@ -106,6 +106,7 @@ def run_unit_tests(tmp_path):
     """Generate kernels without GEMM tools, compile them, and run the unit
     tests yateto generates for them, which compare what each of them computes
     with plain loops over its formula.  Returns the code of the kernels.
+    The options are those of ``Generator.generate``.
     """
     import pathlib
     import re
@@ -118,13 +119,13 @@ def run_unit_tests(tmp_path):
     if shutil.which('c++') is None:
         pytest.skip('needs a C++ compiler')
 
-    def _run(kernels, arch='dhsw'):
+    def _run(kernels, arch='dhsw', **options):
         out = tmp_path / 'gen'
         (out / 'cxxtest').mkdir(parents=True)
         generator = Generator(useArchitectureIdentifiedBy(arch))
         for name, kernel in kernels.items():
             generator.add(name, kernel)
-        generator.generate(str(out), gemm_cfg=GeneratorCollection([]))
+        generator.generate(str(out), gemm_cfg=GeneratorCollection([]), **options)
         (out / 'cxxtest' / 'TestSuite.h').write_text("""
 #pragma once
 #include <cstdio>

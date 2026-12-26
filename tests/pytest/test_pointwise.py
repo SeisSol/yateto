@@ -32,7 +32,7 @@ def indices(names):
 
 
 def loopsOverThePoints(code):
-    return len(re.findall(r'#pragma omp simd\n *for \(int _k = 0;', code))
+    return len(re.findall(r'#pragma omp simd\n *for \(int _k = \d+;', code))
 
 
 def blocks(points, sizes=(6, 3)):
@@ -96,11 +96,13 @@ class TestLoops:
                  for path, points in ((few, 16), (many, 64))]
         assert lines[0] == lines[1]
 
-    def test_one_vectorized_loop_for_each_entry(self, tmp_path):
+    def test_one_vectorized_loop_for_all_entries(self, tmp_path):
         code = body(generate(tmp_path, self.kernels(16)), 'rotate')
-        assert code.count('#pragma omp simd\n    for (int _k = 0; _k < 16; ++_k)') == 9
-        # six and three factors for the entries of the two blocks
-        assert len(re.findall(r'\* _tmp0\[\d+ \+ _k\]', code)) == 6 * 6 + 3 * 3
+        assert code.count('#pragma omp simd\n    for (int _k = 0; _k < 16; ++_k)') == 1
+        # six and three factors for the entries of the two blocks, each of
+        # which is read for all of them at once
+        assert len(re.findall(r'T\[1\*_k(?: \+ \d+)?\] \* _v\d+[);]', code)) == 6 * 6 + 3 * 3
+        assert len(re.findall(r'_v\d+ = _tmp0\[1\*_k(?: \+ \d+)?\];', code)) == 9
 
     def test_the_values_at_the_points_have_the_points_first(self, tmp_path):
         """so that the GEMM before takes them together as well"""
@@ -114,7 +116,8 @@ class TestLoops:
         spp[3, 0, 1] = False
         A, O = Tensor('A', (16, 9)), Tensor('O', (16, 9))
         code = body(generate(tmp_path, {'k': O['kp'] <= A['kq'] * rotation(16, spp=spp)['kqp']}), 'k')
-        assert 'constexpr int _k = 3;' in code
+        assert loopsOverThePoints(code) == 0
+        assert '_C = O + 3;' in code
 
 
 def everything():

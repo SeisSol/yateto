@@ -196,14 +196,14 @@ class TestFlopCounts:
         A = Tensor('A', (N, N)); s = Tensor('s', ())
         kernel = Kernel('k', s[''] <= yf.sum(A['ij'], 'ij'))
         kernel.prepareUntilUnitTest(arch)
-        kernel.prepareUntilCodeGen(BoundingBoxCostEstimator, enableFusedGemm=False)
+        kernel.prepareUntilCodeGen(BoundingBoxCostEstimator)
         assert kernel.nonZeroFlops > 0
 
     def test_an_elementwise_counts_its_entries(self, arch):
         A = Tensor('A', (N, N)); out = Tensor('out', (N, N))
         kernel = Kernel('k', out['ij'] <= yf.sqrt(A['ij']))
         kernel.prepareUntilUnitTest(arch)
-        kernel.prepareUntilCodeGen(BoundingBoxCostEstimator, enableFusedGemm=False)
+        kernel.prepareUntilCodeGen(BoundingBoxCostEstimator)
         assert kernel.nonZeroFlops == N * N
 
 
@@ -237,9 +237,9 @@ class TestSparseOperands:
         kernel = (tmp_path / 'kernel.cpp').read_text()
         # the union of the two patterns is written, and B contributes a literal
         # zero where it has no entry of its own
-        assert 'C[0] = (A[0]) + (B[0]);' in kernel
-        assert 'C[5] = (A[1]) + (0.0);' in kernel
-        assert 'C[7] = (0.0) + (B[1]);' in kernel
+        assert 'C[0] = A[0] + B[0];' in kernel
+        assert 'C[5] = A[1] + 0.0;' in kernel
+        assert 'C[7] = 0.0 + B[1];' in kernel
 
 
 class TestNarrowOperands:
@@ -265,7 +265,7 @@ class TestNarrowOperands:
                          tmp_path)
         assert 'for (int _c = 0; _c < 3; ++_c)' in code
         assert 'for (int _c = 3; _c < 6; ++_c)' in code
-        assert '(0.0)' in code
+        assert '= 0.0 + A[' in code
 
     def test_a_broadcast_summand_covers_the_whole_axis(self, arch, tmp_path):
         trace = Tensor('trace', (6,), self.TRACE)
@@ -274,7 +274,7 @@ class TestNarrowOperands:
         code = self.emit(arch, out['ic'] <= yf.add(v['i'], trace['c']), tmp_path)
         # the other summand is non-zero throughout, so the tail is computed and
         # not left to a memset
-        assert 'out[1*_i + 6*_c] = (v[1*_i]) + (0.0);' in code
+        assert 'out[1*_i + 6*_c] = v[1*_i] + 0.0;' in code
         assert 'memset(out' not in code
 
     def test_a_function_of_zero_is_computed_in_the_tail(self, arch, tmp_path):
@@ -300,6 +300,15 @@ class TestNarrowOperands:
         out = Tensor('out', (N, 11))
         with pytest.raises(Exception, match='Index merge failed'):
             self.emit(arch, out['ic'] <= yf.add(wide['ic'], narrow['ic']), tmp_path)
+
+
+    def test_a_product_with_something_that_goes_on_beyond_it(self, arch, tmp_path):
+        """What the other factor has there is multiplied by a zero."""
+        pattern = np.zeros((N, N), dtype=bool)
+        pattern[1:4, :2] = True
+        P, B, C = Tensor('P', (N, N), spp=pattern), Tensor('B', (N, N)), Tensor('C', (N, N))
+        code = self.emit(arch, C['ij'] <= yf.mul(P['ij'], yf.abs(B['ij'])), tmp_path)
+        assert re.search(r'for \(int _j = 0; _j < 2; \+\+_j\) \{\s*for \(int _i = 1; _i < 4; \+\+_i\) \{[^{}]*C\[', code)
 
 
 class TestZeroScale:
@@ -376,7 +385,7 @@ class TestSlicedOperandsOfASparseProduct:
         kernel = Kernel('k', P['kc'].subslice('c', 3, 5)
                         <= T['kc'].subslice('c', 2, 4) * Q['kc'].subslice('c', 3, 5))
         kernel.prepareUntilUnitTest(arch)
-        kernel.prepareUntilCodeGen(BoundingBoxCostEstimator, False)
+        kernel.prepareUntilCodeGen(BoundingBoxCostEstimator)
 
         def slices(node):
             if isinstance(node, SliceView) and node.term().name() == 'Q':

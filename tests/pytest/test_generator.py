@@ -108,10 +108,10 @@ class TestKernelPreparation:
         kernel = Kernel("k", C["ij"] <= A["ik"] * B["kj"])
         assert kernel.cfg is None
         kernel.prepareUntilUnitTest(arch)
-        # After prepare, cfg is populated and each ProgramPoint has a
-        # live set (LivenessAnalysis has run).
+        # After prepare, cfg is populated: the statements the kernel is made
+        # of, in the order they run.
         assert kernel.cfg is not None
-        assert all(pp.live is not None for pp in kernel.cfg)
+        assert all(action.result is not None for action in kernel.cfg)
 
     def test_prepareUntilCodeGen_populates_nonzero_flops(self, arch):
         from yateto.ast.cost import BoundingBoxCostEstimator
@@ -120,7 +120,7 @@ class TestKernelPreparation:
         C = Tensor("C", (8, 8))
         kernel = Kernel("k", C["ij"] <= A["ik"] * B["kj"])
         kernel.prepareUntilUnitTest(arch)
-        kernel.prepareUntilCodeGen(BoundingBoxCostEstimator, enableFusedGemm=False)
+        kernel.prepareUntilCodeGen(BoundingBoxCostEstimator)
         # The exact flop count for a dense 8x8 matmul is 960 - same
         # value we pinned down in test_ast_visitor.
         assert kernel.nonZeroFlops == 960
@@ -150,7 +150,7 @@ class TestKernelPreparation:
         for kernel in kernels:
             kernel.prepareUntilUnitTest(arch)
         for kernel in kernels:
-            kernel.prepareUntilCodeGen(BoundingBoxCostEstimator, enableFusedGemm=False)
+            kernel.prepareUntilCodeGen(BoundingBoxCostEstimator)
 
         def nodes(node):
             yield node
@@ -493,3 +493,40 @@ class TestCostEstimatorPerTarget:
 
         assert 'cpu' in seen
         assert 'gpu' in seen
+
+
+class TestGeneratorCollection:
+    """What the collection hands out reaches the generated file.
+
+    The headers a tool asks for are written into the kernel source, so the
+    order the tools come back in is part of the output. Two runs of the same
+    generator that differ in it produce two different files and defeat every
+    cache downstream.
+    """
+
+    class _Tool:
+        def __init__(self, name):
+            self.name = name
+            self.includes = [f'{name}.h']
+
+        def supported(self, *args, **kwargs):
+            return True
+
+        def preference(self, *args, **kwargs):
+            return len(self.name)
+
+    def test_the_tools_that_took_a_product_keep_the_order_they_took_one_in(self):
+        from yateto.gemm_configuration import GeneratorCollection
+        tools = [self._Tool(name) for name in ('a', 'bb', 'ccc')]
+        arguments = (8, 8, 8, False, False, False, False, 1.0, 0.0, True, True,
+                     None, None, None, 'cpu')
+        for order in ([2, 0, 1], [1, 2, 0]):
+            collection = GeneratorCollection([tools[position] for position in order])
+            # each call picks the tool with the highest preference among those
+            # the collection was given, so taking one away picks the next
+            picked = []
+            while collection.gemmTools:
+                picked.append(collection.getGemmTool(*arguments))
+                collection.gemmTools = [tool for tool in collection.gemmTools
+                                        if tool is not picked[-1]]
+            assert list(collection.selected) == picked

@@ -1,12 +1,30 @@
+import copy
 from itertools import product
 
-from ...ast.indices import Indices, Range
+from ... import aspp, ir
+from ...ast.indices import Range
 from ..common import *
 from .. import gemm
-from ... import aspp
 from ...memory import DenseMemoryLayout
 
+
+def tensorOp(descr, generator=None, prefetch=None):
+  """The statement a contraction description states."""
+  return ir.LoopOverGEMM(descr.result, [descr.leftTerm, descr.rightTerm],
+                         transA=descr.transA, transB=descr.transB,
+                         alpha=descr.alpha, add=descr.add,
+                         loopRanges=descr.loopRanges, generator=generator,
+                         prefetch=prefetch, m=descr.m, n=descr.n, k=descr.k)
+
+
 class Generic(object):
+  """A contraction run as a loop over matrix products.
+
+  The loops and the pointers are stated here; the product itself is a call,
+  because which kernel takes it is the gemm configuration's decision and not
+  this backend's.
+  """
+
   def __init__(self, arch, descr, target, attrs=None):
     self._arch = arch
     self._descr = descr
@@ -14,18 +32,6 @@ class Generic(object):
     # passed on to the gemm generator, which is where a call into an external
     # kernel is emitted and the batch flags have to be named or not
     self._attrs = attrs
-
-  def _pointer(self, cpp, targetName, baseName, term, loopIndices, fixed, const=True, maybeUnused=False):
-    if isImmediate(term):
-      # nothing to point at: the GEMM writes its numbers into the code, and
-      # it has no loop index, so they are the same in every iteration
-      return
-    indices = term.indices & loopIndices
-    addressStr = term.memoryLayout.addressString(term.indices, indices, fixed) if len(indices) > 0 else ''
-    if len(addressStr) > 0:
-      addressStr = ' + ' + addressStr
-    attribute = '[[maybe_unused]] ' if maybeUnused else ''
-    cpp('{}{} {}* {} = {}{};'.format(attribute, term.datatype.ctype(), 'const' if const else '', targetName, baseName, addressStr))
 
   def _alignedStart(self, term, loopIndices, fixed):
     return term.memoryLayout.isAlignedAddressString(term.indices, term.indices & loopIndices, fixed)
@@ -142,81 +148,66 @@ class Generic(object):
     lr.update({index: Range(value, value + 1) for index, value in fixed.items()})
     return gemmDescr, boundingBoxFromLoopRanges(d.result.indices, lr)
 
-  def _initialize(self, cpp, boxes):
-    """Zero what the statement assigns, but for the boxes its products do.
+  def _buffer(self, term, name=None):
+    """The tensor's storage, or a pointer's name for it.
 
-    Unrolled, a product with the values of one point has a box of its own:
-    the patterns of the operands can differ from point to point, up to one
-    where nothing is left of the product and that no GEMM writes.
+    A pointer names where a buffer starts; it is not storage of its own, so
+    it is nobody's temporary however temporary what it points into is.
     """
-    result = self._descr.result
-    if len(boxes) < 2:
-      initializeWithZero(cpp, result, boxes[0] if boxes else None)
-      return
-    rest = set.intersection(*[set(result.memoryLayout.notWrittenAddresses(box)) for box in boxes])
-    for region in splitByDistance(sorted(rest)) if rest else []:
-      cpp.memset(f'{result.name} + {min(region)}', max(region) - min(region) + 1, result.datatype.ctype())
+    if name is None:
+      return ir.Buffer.fromDescription(term)
+    return ir.Buffer(name, term.datatype, term.memoryLayout, term.eqspp)
 
-  def _generateSingle(self, cpp, routineCache, gemm_cfg, fixed, gemmDescr):
+  def _pointers(self, builder, sources, names, loopIndices, indices):
+    """The pointers that move along `loopIndices` and stay put on the rest.
+
+    One for each operand, the result and what to prefetch, from what it is
+    called around the loops to what it is called within them. An operand whose
+    numbers the product writes into its code has nothing to point at: it has
+    no loop index either, so the numbers are the same in every iteration.
+    """
     d = self._descr
+    pointers = []
+    for term, source, name, role in zip((d.leftTerm, d.rightTerm, d.result, d.result),
+                                        sources, names, 'ABCP'):
+      if name is None or isImmediate(term):
+        continue
+      moving = term.indices & loopIndices
+      axes = {position for position, index in enumerate(term.indices) if index in moving}
+      # an axis the pointer stays put on contributes nothing, so what stands in
+      # its coordinate is never read
+      coords = [indices.get(index, 0) for index in term.indices]
+      buffer = self._buffer(term) if source == term.name else self._buffer(term, source)
+      # not every GEMM generator reads what to prefetch, directly or through
+      # the pointer of an inner loop
+      pointers.append(builder.add(ir.Pointer(buffer, coords, axes, name=name, const=role != 'C',
+                                             maybeUnused=role == 'P')))
+    return pointers
 
-    hasOuterLoops = len(d.outerLoopIndices) > 0
-    hasInnerLoops = len(d.innerLoopIndices) > 0
-    (outerAname, outerBname, outerCname, outerPrefetchName), \
-      (innerAname, innerBname, innerCname, innerPrefetchName) = self._names()
+  def _nest(self, builder, loopIndices, ranges, fixed, indices):
+    """The nest over the indices that are not pinned, or None where it is empty.
 
-    if hasOuterLoops and self._target == 'gpu':
-      raise RuntimeError("Loop over GEMM with the outer loop hasn't been implemented yet "
-                         "for the GPU-like architectures")
+    A pinned index that misses the range this nest runs over means the nest
+    never runs, and nothing at all is stated for it.
+    """
+    names = [str(index) for index in loopIndices]
+    for name in names:
+      if name in fixed and not (ranges[name].start <= fixed[name] < ranges[name].stop):
+        return None
+    free = [indices[name] for name in names if name not in fixed]
+    if names and not free:
+      # every index of this nest is pinned, so there is no nest and nothing to
+      # separate from what surrounds it
+      return builder
+    return ir.loopNest(builder, free, ranges, simd=False)
 
-    class LoGBody(object):
-      def __call__(s):
-        if hasInnerLoops:
-          self._pointer(cpp, innerAname, outerAname, d.leftTerm, d.innerLoopIndices, fixed)
-          self._pointer(cpp, innerBname, outerBname, d.rightTerm, d.innerLoopIndices, fixed)
-          self._pointer(cpp, innerCname, outerCname, d.result, d.innerLoopIndices, fixed, const=False)
-          if outerPrefetchName is not None:
-            # not every GEMM generator reads it
-            self._pointer(cpp, innerPrefetchName, outerPrefetchName, d.result, d.innerLoopIndices, fixed,
-                          maybeUnused=True)
-        generator = gemm.generator(self._arch, gemmDescr, gemm_cfg, self._target,
-                                   self._attrs)
-        return generator.generate(cpp, routineCache)
-
-    class InnerLoopBody(object):
-      def __call__(s):
-        flops = 0
-        if hasOuterLoops:
-          self._pointer(cpp, outerAname, d.leftTerm.name, d.leftTerm, d.outerLoopIndices, fixed)
-          self._pointer(cpp, outerBname, d.rightTerm.name, d.rightTerm, d.outerLoopIndices, fixed)
-          self._pointer(cpp, outerCname, d.result.name, d.result, d.outerLoopIndices, fixed, const=False)
-          if d.prefetchName is not None:
-            # not every GEMM generator reads it, directly or through the
-            # pointer of an inner loop
-            self._pointer(cpp, outerPrefetchName, d.prefetchName, d.result, d.outerLoopIndices, fixed,
-                          maybeUnused=True)
-
-        if d.assignLoopRanges is not None:
-          gemmDescr.setBeta(0.0)
-          flops += forLoops(cpp, d.innerLoopIndices, d.assignLoopRanges, LoGBody(), pragmaSimd=False, fixed=fixed)
-        if d.addLoopRanges is not None:
-          gemmDescr.setBeta(1.0)
-          for addLoopRanges in d.addLoopRanges:
-            flops += forLoops(cpp, d.innerLoopIndices, addLoopRanges, LoGBody(), pragmaSimd=False, fixed=fixed)
-        return flops
-
-    return forLoops(cpp, d.outerLoopIndices, d.loopRanges, InnerLoopBody(), pragmaSimd=False, fixed=fixed)
-
-  def generate(self, cpp, routineCache, gemm_cfg):
+  def lower(self, gemm_cfg):
     d = self._descr
 
     unrollNeeded = set()
-    if d.leftTerm.memoryLayout.isSparse():
-      unrollNeeded |= set(d.leftTerm.indices)
-    if d.rightTerm.memoryLayout.isSparse():
-      unrollNeeded |= set(d.rightTerm.indices)
-    if d.result.memoryLayout.isSparse():
-      unrollNeeded |= set(d.result.indices)
+    for term in (d.leftTerm, d.rightTerm, d.result):
+      if term.memoryLayout.isSparse():
+        unrollNeeded |= set(term.indices)
 
     # NOTE: the unrolled indices are nested loops in the emitted code, so their
     #       order is part of the output. Filtering the loop ranges keeps that
@@ -224,10 +215,64 @@ class Generic(object):
     #       enumerates in an order PYTHONHASHSEED varies between runs.
     toBeUnrolled = [index for index in d.loopRanges if index in unrollNeeded]
 
+    # One product per value of the indices that have to be pinned: a sparse
+    # operand has an address for a known entry and none for an index, so the
+    # indices that reach it are numbers before anything is stated.
     values = [range(d.loopRanges[index].start, d.loopRanges[index].stop) for index in toBeUnrolled]
     unrolled = [dict(zip(toBeUnrolled, at)) for at in product(*values)]
     gemms = [self._describe(fixed) for fixed in unrolled]
+
+    region = ir.Region()
+    builder = ir.Builder(region)
     if not d.add:
-      self._initialize(cpp, [box for _, box in gemms if box is not None])
-    return sum(self._generateSingle(cpp, routineCache, gemm_cfg, fixed, gemmDescr)
-               for fixed, (gemmDescr, _) in zip(unrolled, gemms) if gemmDescr is not None)
+      # Unrolled, a product with the values of one point has a box of its own:
+      # the patterns of the operands can differ from point to point, up to one
+      # where nothing is left of the product and that no GEMM writes.
+      ir.zero(builder, self._buffer(d.result), *[box for _, box in gemms if box is not None])
+    for fixed, (gemmDescr, _) in zip(unrolled, gemms):
+      if gemmDescr is None:
+        continue
+      # each has a scope of its own, since each names its own pointers
+      inner = ir.Builder(builder.add(ir.Scope()).region) if fixed else builder
+      self._single(inner, fixed, gemmDescr, gemm_cfg)
+    return region
+
+  def _single(self, builder, fixed, gemmDescr, gemm_cfg):
+    d = self._descr
+    if len(d.outerLoopIndices) > 0 and self._target == 'gpu':
+      raise RuntimeError("Loop over GEMM with the outer loop hasn't been implemented yet "
+                         "for the GPU-like architectures")
+
+    # a pinned index is a number wherever it is read, which is what turns a
+    # sparse operand's address into one
+    indices = {name: ir.Index(name) for name in d.loopRanges}
+    indices.update(fixed)
+
+    outerNest = self._nest(builder, d.outerLoopIndices, d.loopRanges, fixed, indices)
+    if outerNest is None:
+      return
+    whole = (d.leftTerm.name, d.rightTerm.name, d.result.name, d.prefetchName)
+    outer, inner = self._names()
+    around = []
+    if len(d.outerLoopIndices) > 0:
+      around = self._pointers(outerNest, whole, outer, d.outerLoopIndices, indices)
+
+    boxes = [] if d.assignLoopRanges is None else [(d.assignLoopRanges, 0.0)]
+    boxes += [(ranges, 1.0) for ranges in d.addLoopRanges or ()]
+    for ranges, beta in boxes:
+      nest = self._nest(outerNest, d.innerLoopIndices, ranges, fixed, indices)
+      if nest is None:
+        continue
+      within = []
+      if len(d.innerLoopIndices) > 0:
+        within = self._pointers(nest, outer, inner, d.innerLoopIndices, indices)
+      call = copy.copy(gemmDescr)
+      call.setBeta(beta)
+      generator = gemm.generator(self._arch, call, gemm_cfg, self._target, self._attrs)
+      # the product reads the two operands and writes the result, whichever
+      # kernel ends up performing it
+      nest.add(ir.Call(generator.generate,
+                       reads=[self._buffer(term) for term in (d.leftTerm, d.rightTerm, d.result)
+                              if not isImmediate(term)],
+                       writes=[self._buffer(d.result)],
+                       operands=around + within))

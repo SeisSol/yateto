@@ -159,7 +159,8 @@ class Kernel(object):
       self.cfg = graphPass.visit(self.cfg)
       name = type(graphPass).__name__
       self.rewrites[name] += graphPass.rewrites
-      self._reportGraph(f'after {name}', reuse)
+      if graphPass.rewrites > 0:
+        self._reportGraph(f'after {name}', reuse)
     self._reportUnreachable()
 
   def _reportGraph(self, when, reuse=False):

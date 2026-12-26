@@ -1,5 +1,6 @@
 """Putting nests that walk the same entries into one nest."""
 
+import functools
 import itertools
 
 from .. import ops as operations
@@ -72,7 +73,7 @@ class _Run:
     self._first = nest
     self._members = [nest]
     self._size = nest.size
-    self._touched = Touched().add(nest.touched)
+    self._touched = None
     self._before = []
     self._pending = []
     # what the first members touch, said without the loops they share
@@ -89,7 +90,11 @@ class _Run:
     """
     if not self._first.fits(nest) \
        or self._size + nest.size > MOST_ACCESSES \
-       or self._touched.clashesWith(nest.touched, nest.lengths) \
+       or self._first.touched is None or nest.touched is None:
+      return False
+    if self._touched is None:
+      self._touched = Touched().add(self._first.touched)
+    if self._touched.clashesWith(nest.touched, nest.lengths) \
        or (nest.HANDS_ON and not self._all().clashesWith(Touched.of(nest.op))):
       return False
     self._members.append(nest)
@@ -105,7 +110,7 @@ class _Run:
       # Whoever reads a value stands behind it, and what those two are read
       # from is nothing a kernel writes. Anything else says what it touches.
       touched = Touched.of(op) if isinstance(op, (Memset, Scope)) else None
-      if touched is None or self._all().clashesWith(touched):
+      if touched is None or self._first.touched is None or self._all().clashesWith(touched):
         return False
     self._pending.append(op)
     return True
@@ -132,7 +137,6 @@ class _Nest:
   def __init__(self, op, loops):
     self.op = op
     self.loops = loops
-    self.touched = Touched.of(op, [loop.index[0] for loop in self._shared()])
     #: how many iterations the loops have that the nests of a run share
     self.lengths = tuple(loop.domain.size() for loop in self._shared())
     self.size = self._accesses()
@@ -142,14 +146,20 @@ class _Nest:
   def of(cls, op):
     """The nest that an operation is, or None where it is none.
 
-    One that states its entries is not one this can reason about, nor is one
-    that does not say what it touches. Zeros take a loop of their own.
+    One that states its entries is not one this can reason about. Zeros take a
+    loop of their own.
     """
     loops = _chain(op)
     if loops is None or any(isinstance(inner, Memset) for inner in op.region.walk()):
       return None
     nest = cls(op, loops)
-    return nest if nest.touched is not None and nest._usable() else None
+    return nest if nest._usable() else None
+
+  @functools.cached_property
+  def touched(self):
+    """What it touches in one iteration of the loops that the nests of a run
+    share, or None where it does not say."""
+    return Touched.of(self.op, [loop.index[0] for loop in self._shared()])
 
   def fits(self, other):
     """Whether the other nest walks the same space in the same way. One that

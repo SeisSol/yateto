@@ -293,6 +293,111 @@ class TestDeviceMarkersOnData:
                         f'-I{include}', f'-I{gen}'], check=True, capture_output=True, text=True)
 
 
+class TestOperandVisitor:
+    """`visitOperands` names what a caller hands over, for code that knows where the tensors lie,
+    but not which of them a kernel asks for."""
+
+    @staticmethod
+    def build(g):
+        a, b, c = (Tensor(name, (5, 5)) for name in 'abc')
+        d_q = [Tensor('dQ({})'.format(i), (5, 5)) for i in range(4)]
+        m = Tensor('M', (5, 5), spp={(i, i): str(1.0 + i) for i in range(5)})
+        x, y = Scalar('x'), [Scalar('y({})'.format(i)) for i in range(3)]
+        g.add('k', c['ij'] <= x * a['ik'] * b['kj'] + y[2] * m['ij'] + c['ij'])
+        for i in range(2):
+            g.add('fam({})'.format(i), d_q[i + 1]['ij'] <= d_q[3 * i]['ik'] * a['kj'])
+
+    @staticmethod
+    def visited(kernel_h, name):
+        body = kernel_h.split(f'struct {name} {{')[1].split('visitOperands(VisitorT&& visit) {')[1]
+        calls = [line.strip() for line in body.split('\n      }')[0].splitlines()]
+        assert calls[:2] == ['', 'static_cast<void>(visit);']
+        return calls[2:]
+
+    def test_it_names_all_a_caller_hands_over(self, tmp_path, arch):
+        kernel_h = generate(tmp_path, self.build, arch)['kernel.h']
+        # (in the order the kernel uses them, the scalars first; M comes from bindGlobals)
+        assert set(self.visited(kernel_h, 'k')) == {
+            'visit(::yateto::KernelOperand<tensor::x, ::yateto::Access::Value>{}, x);',
+            'visit(::yateto::KernelOperand<tensor::y, ::yateto::Access::Value>{}, y(2), 2U);',
+            'visit(::yateto::KernelOperand<tensor::a, ::yateto::Access::Read>{}, a);',
+            'visit(::yateto::KernelOperand<tensor::b, ::yateto::Access::Read>{}, b);',
+            'visit(::yateto::KernelOperand<tensor::c, ::yateto::Access::Write>{}, c);'}
+        assert 'M = pool.M_' in kernel_h
+
+    def test_a_family_of_kernels_names_what_any_of_them_takes(self, tmp_path, arch):
+        kernel_h = generate(tmp_path, self.build, arch)['kernel.h']
+        assert set(self.visited(kernel_h, 'fam')) == {
+            'visit(::yateto::KernelOperand<tensor::a, ::yateto::Access::Read>{}, a);'} | {
+            'visit(::yateto::KernelOperand<tensor::dQ, ::yateto::Access::Write>{{}}, dQ({0}), {0}U);'
+            .format(i) for i in range(4)}
+
+    def test_a_constant_without_values_comes_from_the_caller(self, tmp_path, arch):
+        def build(g):
+            c = Tensor('c', (5, 5))
+            m = [Tensor('M(0)', (5, 5)),
+                 Tensor('M(1)', (5, 5), spp={(i, i): '2.0' for i in range(5)})]
+            g.add('k', c['ij'] <= m[0]['ij'] + m[1]['ij'])
+
+        visited = self.visited(generate(tmp_path, build, arch)['kernel.h'], 'k')
+        assert 'visit(::yateto::KernelOperand<tensor::M, ::yateto::Access::Read>{}, M(0), 0U);' in visited
+        assert not any('M(1)' in line for line in visited)
+
+    def test_a_kernel_without_any_compiles_too(self, tmp_path, arch):
+        """(no warning of an argument nobody uses)"""
+        def build(g):
+            m = Tensor('M', (5, 5), spp={(i, i): '2.0' for i in range(5)})
+            g.add('k', Tensor('c', (5, 5))['ij'] <= m['ij'])
+
+        assert self.visited(generate(tmp_path, build, arch)['kernel.h'], 'k') == [
+            'visit(::yateto::KernelOperand<tensor::c, ::yateto::Access::Write>{}, c);']
+
+    @pytest.mark.skipif(shutil.which('g++') is None, reason='needs a C++ compiler')
+    def test_a_visitor_binds_by_the_tensor(self, tmp_path, arch):
+        """One that knows where each tensor lies binds any kernel with it."""
+        gen = tmp_path / 'gen'
+        gen.mkdir()
+        generate(gen, self.build, arch)
+        source = tmp_path / 'main.cpp'
+        source.write_text('''
+#include "kernel.h"
+#include "tensor.h"
+#include <type_traits>
+using namespace yateto;
+struct Bind {
+  double a[tensor::a::size()], b[tensor::b::size()], c[tensor::c::size()];
+  double dQ[4][tensor::dQ::size(0)];
+  int written{0};
+  template <typename Tensor, Access Use, typename Member, typename... Index>
+  void operator()(KernelOperand<Tensor, Use>, Member& member, Index... index) {
+    written += Use == Access::Write ? 1 : 0;
+    if constexpr (Use == Access::Value) { member = 0.5; }
+    else if constexpr (std::is_same_v<Tensor, tensor::dQ>) { member = dQ[(index + ...)]; }
+    else if constexpr (std::is_same_v<Tensor, tensor::a>) { member = a; }
+    else if constexpr (std::is_same_v<Tensor, tensor::b>) { member = b; }
+    else { static_assert(std::is_same_v<Tensor, tensor::c>); member = c; }
+  }
+};
+int main() {
+  Bind bind;
+  kernel::k k;
+  k.visitOperands(bind);
+  kernel::fam fam;
+  fam.visitOperands(bind);
+  const bool right = k.a == bind.a && k.b == bind.b && k.c == bind.c && k.x == 0.5 &&
+                     k.y(2) == 0.5 && fam.a == bind.a && fam.dQ(3) == bind.dQ[3] &&
+                     fam.dQ(0) == bind.dQ[0] && bind.written == 5;
+  return right ? 0 : 1;
+}
+''')
+        include = pathlib.Path(__file__).resolve().parents[2] / 'include'
+        program = tmp_path / 'main'
+        subprocess.run(['g++', '-std=c++17', '-Wall', '-Wextra', '-Werror', str(source),
+                        '-o', str(program), f'-I{include}', f'-I{gen}'],
+                       check=True, capture_output=True, text=True)
+        subprocess.run([str(program)], check=True)
+
+
 class TestHeaderGuards:
     def test_guards_follow_the_namespace(self, tmp_path, arch):
         files = generate(tmp_path, matmul, arch, namespace='someproject::variant')

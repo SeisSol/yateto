@@ -386,6 +386,23 @@ class TestKernelStruct:
         # the offsets are there as they always were
         assert 'int extraOffset_Q{};' in k and 'int extraOffset_nb{};' in k
 
+    def test_a_visitor_gets_the_members_that_go_with_an_operand(self, tmp_path):
+        """What says how the elements of the batch are reached is set together
+        with the operand; a stride or a slot is null where the kernel knows it."""
+        _, files = exportAll(mixed, tmp_path)
+        k = struct(files['kernel.h'], 'k')
+        body = k.split('visitOperands(VisitorT&& visit) {')[1].split('\n      }')[0]
+        operand = 'visit(::yateto::KernelOperand<tensor::{}, ::yateto::Access::{}>{{}}, ' \
+                  '::yateto::BatchMember{{{}}}{});'
+        assert {line.strip() for line in body.splitlines()} == {
+            '', 'static_cast<void>(visit);',
+            operand.format('Q', 'Read', 'Q, extraOffset_Q, nullptr, nullptr', ''),
+            operand.format('star', 'Read',
+                           'star(1), extraOffset_star(1), &stride_star(1), nullptr', ', 1U'),
+            operand.format('nb', 'Read', 'nb, extraOffset_nb, nullptr, &slot_nb', ''),
+            operand.format('out', 'Write', 'out, extraOffset_out, nullptr, nullptr', ''),
+            operand.format('A', 'Read', 'A, extraOffset_A, nullptr, nullptr', '')}
+
     def test_execute_asserts_they_are_set(self, tmp_path):
         _, files = exportAll(mixed, tmp_path)
         body = execute(files['kernel.cpp'])

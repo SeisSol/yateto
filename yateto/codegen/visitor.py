@@ -176,6 +176,8 @@ class OptimizedKernelGenerator(KernelGenerator):
   TEMP_MAX_MEM_REQUIRED_NAME = 'TmpMaxMemRequiredInBytes'
   BIND_GLOBALS_NAME = 'bindGlobals'
   BIND_GLOBALS_ARGUMENT = 'pool'
+  VISIT_OPERANDS_NAME = 'visitOperands'
+  VISIT_OPERANDS_ARGUMENT = 'visit'
 
 
   def __init__(self, arch, routineCache, dataCache, routine_exporters, namespace='',
@@ -493,6 +495,50 @@ class OptimizedKernelGenerator(KernelGenerator):
               self.OUTBOUND_BYTES_NAME: moved(outTensors)}
     return counts if conditionNames(counts.values()) else {}
 
+  def _generateOperandVisitor(self, header, scalars, tensors, writable, isBound, target,
+                              runtimeStrides, runtimeSlots):
+    """A function over the operands a caller hands over, for code that knows where the tensors
+    lie, but not which of them a kernel asks for."""
+    support = '::{}'.format(SUPPORT_LIBRARY_NAMESPACE)
+
+    def described(baseName, access):
+      prefix, member = Tensor.splitBasename(baseName)
+      return '{}::KernelOperand<{}{}::{}, {}::Access::{}>{{}}'.format(
+        support, prefix, InitializerGenerator.TENSOR_NAMESPACE, member, support, access)
+
+    def memberOf(name, group):
+      return '{}({})'.format(name, ', '.join(map(str, group))) if group else name
+
+    def visited(baseName, access, member, group):
+      header('{}({});'.format(self.VISIT_OPERANDS_ARGUMENT, ', '.join(
+        [described(baseName, access), member] + ['{}U'.format(index) for index in group])))
+
+    header('//! Calls `{}` for every operand and every scalar the caller hands over (the constants '
+           'come from'.format(self.VISIT_OPERANDS_ARGUMENT))
+    header('//! `{}`), with the `{}::KernelOperand` it is, the member that takes it, and its index in its '
+           'family.'.format(self.BIND_GLOBALS_NAME, SUPPORT_LIBRARY_NAMESPACE))
+    header('template<typename VisitorT>')
+    with header.Function(self.VISIT_OPERANDS_NAME, 'VisitorT&& {}'.format(self.VISIT_OPERANDS_ARGUMENT)):
+      header('static_cast<void>({});'.format(self.VISIT_OPERANDS_ARGUMENT))
+      for baseName, groups in scalars.items():
+        name = Tensor.splitBasename(baseName)[1]
+        for group in sorted(groups):
+          visited(baseName, 'Value', memberOf(name, group), group)
+      for baseName, groups in tensors.items():
+        name = Tensor.splitBasename(baseName)[1]
+        for group in sorted(self._handedOver(groups, self._families.get(baseName, {}), isBound(baseName))):
+          member = memberOf(name, group)
+          if target == 'gpu':
+            def parameter(which, asked):
+              where = memberOf(BatchedOperationsAux.parameterName(which, baseName), group)
+              return '&' + where if baseName in asked else 'nullptr'
+            member = '{}::BatchMember{{{}, {}, {}, {}}}'.format(
+              support, member,
+              memberOf('{}_{}'.format(BatchedOperationsAux.EXTRA_OFFSET_NAME, name), group),
+              parameter('stride', runtimeStrides), parameter('slot', runtimeSlots))
+          visited(baseName, 'Write' if writable[baseName] else 'Read', member, group)
+    header.emptyline()
+
   def _generateByCondition(self, header, kernelOutlines, familyStride):
     """Overloads of the functions that state the counts, which take the
     conditions of the statements: `nonZeroFlops({.flag = true})`."""
@@ -601,9 +647,7 @@ class OptimizedKernelGenerator(KernelGenerator):
     handed = dict()
     for baseName, groups in tensors.items():
       bound = bool(constant.get(baseName)) and not writable.get(baseName)
-      family = families.get(baseName, {})
-      handed[baseName] = {group for group in groups
-                          if not bound or family.get(group) is None or family[group].values() is None}
+      handed[baseName] = cls._handedOver(groups, families.get(baseName, {}), bound)
       operands.append({'name': baseName,
                        'member': Tensor.splitBasename(baseName)[1],
                        'rank': rankOf(groups),
@@ -634,6 +678,13 @@ class OptimizedKernelGenerator(KernelGenerator):
                   for baseName, groups in scalars.items()],
       'kernels': kernels,
     }
+
+  @staticmethod
+  def _handedOver(groups, family, bound):
+    """The members of a family that a caller hands over: all a kernel uses, or, of a constant
+    `bindGlobals` binds, the ones the pool holds no values for."""
+    return {group for group in groups
+            if not bound or family.get(group) is None or family[group].values() is None}
 
   @classmethod
   def _addFromKO(cls, koEntries, entries):
@@ -1062,6 +1113,9 @@ class OptimizedKernelGenerator(KernelGenerator):
           for base_name in runtimeSlots:
             generate_parameter_args(base_name, tensors[base_name], 'slot', 'unsigned')
         header.emptyline()
+
+        self._generateOperandVisitor(header, scalars, tensors, writable, isBound, target,
+                                     runtimeStrides, runtimeSlots)
 
         if len(prefetch) > 0:
           with header.Struct(self.PREFETCHSTRUCT_NAME):

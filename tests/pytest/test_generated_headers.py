@@ -16,7 +16,8 @@ import subprocess
 import numpy as np
 import pytest
 
-from yateto import Generator, Tensor, useArchitectureIdentifiedBy
+import yateto.functions as yf
+from yateto import Generator, Scalar, Tensor, useArchitectureIdentifiedBy
 from yateto.gemm_configuration import GeneratorCollection
 
 
@@ -62,6 +63,17 @@ class TestTensorHeader:
     def test_single_tensor_has_no_index_function(self, tmp_path, arch):
         tensor_h = generate(tmp_path, matmul, arch)['tensor.h']
         assert 'index(' not in tensor_h
+
+    def test_every_scalar_of_a_kernel_has_a_class(self, tmp_path, arch):
+        """Also one that a kernel reads as an operand alone, not as a factor; it had none."""
+        def build(g):
+            a, c = Tensor('a', (5, 5)), Tensor('c', (5, 5))
+            g.add('k', c['ij'] <= Scalar('factor') * yf.maximum(a['ij'], Scalar('floor')))
+
+        files = generate(tmp_path, build, arch)
+        for name in ('factor', 'floor'):
+            assert f'struct {name} {{' in files['tensor.h']
+            assert re.search(rf'double {name}\b', files['kernel.h'])
 
 
 class TestKernelHeader:

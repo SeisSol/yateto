@@ -254,10 +254,12 @@ def _scalarsOf(cfg):
   return S
 
 class ScalarsSet(object):
-  """The scalars the caller sets, i.e. the ones in the kernel signature."""
+  """The scalars the caller sets, i.e. the ones in the kernel signature: the
+  factors of the actions, and the ones an action reads among its operands."""
 
   def visit(self, cfg):
-    scalars = _scalarsOf(cfg)
+    scalars = _scalarsOf(cfg) | {var.tensor for var in SortedGlobalsList().visit(cfg)
+                                 if var.tensor.isPassedByValue()}
     # a derived scalar is computed in the prologue, so it also pulls in the
     # named scalars its expression reads
     for derived in [s for s in scalars if isinstance(s, DerivedScalar)]:

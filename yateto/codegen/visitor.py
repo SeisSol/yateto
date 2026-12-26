@@ -324,11 +324,11 @@ class OptimizedKernelGenerator(KernelGenerator):
       function = functionIO.getvalue()
     inMemory = factory.inMemory
 
-    # A by-value operand is a scalar wherever it turns up, not only in the
-    # scaling slot of an action. Collected here rather than only from there,
-    # because a kernel that uses one both ways would otherwise declare the name
-    # twice -- once by value and once as a pointer -- and not compile.
-    byValue = [var.tensor for var in variables if var.tensor.isPassedByValue()]
+    # A by-value operand is a scalar wherever it turns up (ScalarsSet), not
+    # only in the scaling slot of an action: a kernel that uses one both ways
+    # would otherwise declare the name twice -- once by value and once as a
+    # pointer -- and not compile.
+    #
     # An operand whose data is in the generated code has nothing to pass and
     # nothing to bind: neither a member nor a scalar. It stays in the
     # initializer namespace, where it describes a tensor rather than an
@@ -338,7 +338,7 @@ class OptimizedKernelGenerator(KernelGenerator):
                  if not var.tensor.isPassedByValue()
                  and (var.tensor.isPassedAsArgument()
                       or var.tensor.nameWithNamespace() in inMemory)]
-    for scalar in sorted(set(scalarsP) | set(byValue), key=str):
+    for scalar in scalarsP:
       self.KernelOutline._addTensor(scalar, scalars)
       datatype[scalar.baseNameWithNamespace()] = scalar.getDatatype(self._arch)
     for var in variables:
@@ -1423,7 +1423,7 @@ class UnitTestGenerator(KernelGenerator):
 
     use_flags = device_test and attrs is not None and attrs.flags
 
-    scalars = ScalarsSet().visit(cfg)
+    scalars = sorted(ScalarsSet().visit(cfg), key=str)
     variables = SortedGlobalsList().visit(cfg)
     # A by-value operand is a scalar wherever it turns up, as it is in the
     # kernel's signature: the kernel takes its value, and there is no buffer,
@@ -1434,10 +1434,6 @@ class UnitTestGenerator(KernelGenerator):
     # Whether the kernel has an index list to be handed (`elementIndices`).
     indexed = device_test and any(self._element(var) is not None and self._element(var).isIndexed()
                                   for var in variables)
-    scalars = {scalar.name(): scalar for scalar in scalars}
-    for var in byValue:
-      scalars.setdefault(var.tensor.name(), var.tensor)
-    scalars = sorted(scalars.values(), key=str)
     conditions = self._conditionVariables(cfg)
     # A constant the kernel binds is read in the arrangement it was generated
     # against, which need not be the tensor's own, and only the pool holds it

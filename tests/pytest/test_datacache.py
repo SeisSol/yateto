@@ -249,6 +249,7 @@ class TestAFamilyIsArrangedAsAWhole:
         assert re.search(r'double const F_1_\w+\[24\]', pool_h)
 
 
+@pytest.mark.usefixtures('arch')
 class TestArrangementIdentity:
     """A tag says how a family is held, so it covers every member of it."""
 

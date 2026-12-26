@@ -33,6 +33,9 @@ from yateto.ast.indices import Indices, Range
 from yateto.memory import CSCMemoryLayout, DenseMemoryLayout
 from yateto.type import AddressingMode, Datatype
 
+# the layouts of the tensors align against what the kernels are generated for
+pytestmark = pytest.mark.usefixtures('arch')
+
 N = 4
 
 

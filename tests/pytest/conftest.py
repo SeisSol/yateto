@@ -31,6 +31,15 @@ if _REPO_ROOT not in sys.path:
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture(autouse=True)
+def noArchitectureIsLeft():
+    """What a test sets for the layouts to align against ends with the test."""
+    from yateto.memory import MemoryLayout
+
+    yield
+    MemoryLayout.DEFAULT_ALIGNMENT_ARCH = None
+
+
 @pytest.fixture
 def arch():
     """A host architecture used when passes need alignment info.
@@ -40,12 +49,8 @@ def arch():
     test so no state leaks between tests.
     """
     from yateto import useArchitectureIdentifiedBy
-    from yateto.memory import MemoryLayout
 
-    a = useArchitectureIdentifiedBy("dhsw")
-    yield a
-    # Reset the default alignment architecture to keep tests hermetic.
-    MemoryLayout.DEFAULT_ALIGNMENT_ARCH = None
+    yield useArchitectureIdentifiedBy("dhsw")
 
 
 @pytest.fixture

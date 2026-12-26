@@ -1,4 +1,4 @@
-from ..common import TinytcKernelArgument, TinytcScalarKernelArgument, TinytcWrapper, makeMemrefType, makeBatchType, makeLoad
+from ..common import TinytcKernelArgument, TinytcScalarKernelArgument, TinytcWrapper, makeMemrefType, makeBatchType, makeLoad, toTinyTCType, toTinyTCImmediate
 from ...ast.indices import BoundingBox
 from ..cache import TinytcWriter
 from ...ast.node import IndexedTensor
@@ -82,7 +82,7 @@ class FusedGemmsTinytc:
                 return ([IntImmValue(IntegerType.index, o) for o in offsets],
                         [IntImmValue(IntegerType.index, s) for s in sizes])
 
-            alpha = bb.add(ConstantInst(toTinyTCImmediate(toTinyTCType(res.datatype), scalar)))
+            alpha = bb.add(ConstantInst(toTinyTCImmediate(res.datatype, scalar)))
             op1_sub = bb.add(
                 SubviewInst(
                     op1_val,
@@ -91,7 +91,7 @@ class FusedGemmsTinytc:
                 SubviewInst(
                     op2_val,
                     *offsetSizeLists(node.rightTerm().memoryLayout(), k, n)))
-            beta = bb.add(ConstantInst(toTinyTCImmediate(toTinyTCType(res.datatype), 1.0 if add else 0.0)))
+            beta = bb.add(ConstantInst(toTinyTCImmediate(res.datatype, 1.0 if add else 0.0)))
             res_sub = bb.add(
                 SubviewInst(res_val,
                             *offsetSizeLists(node.memoryLayout(), m, n)))
@@ -112,7 +112,7 @@ class FusedGemmsTinytc:
         for key, val in args.items():
             name = f'_tmp{val.name}' if val.name.isnumeric() else val.name
             wrapper_args.append(
-                TinytcKernelArgument(name, str(key), is_constant[key],
+                TinytcKernelArgument(name, key.datatype, str(key), is_constant[key],
                                      key.is_temporary, key in modified))
         wrapper = TinytcWrapper(kernel, wrapper_args)
         cpp(wrapper.call())

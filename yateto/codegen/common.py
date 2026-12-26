@@ -436,18 +436,19 @@ class BatchedOperationsAux:
 
 class TinytcKernelArgument:
 
-  def __init__(self, name: str, datatype: str, call_expr: str, constant: bool, temporary: bool, modified: bool, offset: int = 0):
+  def __init__(self, name: str, datatype: Datatype, call_expr: str, constant: bool, temporary: bool, modified: bool, offset: int = 0):
     """Kernel argument for TinytcWrapper.
 
     Arguments:
     name -- Argument name
-    datatype -- Argument datatype in C/C++
+    datatype -- Argument datatype
     call_expr -- Expression used in calling wrapper
     constant -- Whether a tensor is invariant to group id
     temporary -- Whether a tensor is stored in a temporary buffer
     modified -- Whether tensor is modified during kernel
     """
     self.name = name
+    self.datatype = datatype
     self.call_expr = call_expr
     self.constant = constant
     self.temporary = temporary
@@ -456,8 +457,9 @@ class TinytcKernelArgument:
 
 class TinytcScalarKernelArgument:
 
-  def __init__(self, name: str, call_expr: str):
+  def __init__(self, name: str, datatype: Datatype, call_expr: str):
     self.name = name
+    self.datatype = datatype
     self.call_expr = call_expr
 
 class TinytcWrapper:
@@ -477,13 +479,13 @@ class TinytcWrapper:
     self.call_args = []
     for arg in arguments:
         if isinstance(arg, TinytcScalarKernelArgument):
-            self.wrapper_args.append(f'{arg.datatype} {arg.name}')
+            self.wrapper_args.append(f'{arg.datatype.ctype()} {arg.name}')
             self.wrapper_call_args.append(arg.name)
             self.call_args.append(arg.call_expr)
         else:
           ptr2ptr = '*' if not (arg.constant or arg.temporary) else ''
           const = ' const' if not (arg.modified or arg.temporary) else ''
-          wrapper_type = f'{arg.datatype}{const}*{ptr2ptr}'
+          wrapper_type = f'{arg.datatype.ctype()}{const}*{ptr2ptr}'
           self.wrapper_args.append(f'{wrapper_type} {arg.name}')
           self.wrapper_call_args.append(arg.name)
           self.call_args.append(f'const_cast<{wrapper_type}>({arg.call_expr})')
@@ -581,12 +583,6 @@ def toTinyTCType(datatype: Datatype):
   }[datatype]
 
 def toTinyTCImmediate(datatype: Datatype, value):
-  return {
-    Datatype.BOOL: lambda value: IntImmValue(IntegerType.i1, value),
-    Datatype.I8: lambda value: IntImmValue(IntegerType.i8, value),
-    Datatype.I16: lambda value: IntImmValue(IntegerType.i16, value),
-    Datatype.I32: lambda value: IntImmValue(IntegerType.i32, value),
-    Datatype.I64: lambda value: IntImmValue(IntegerType.i64, value),
-    Datatype.F32: lambda value: FloatImmValue(FloatingType.f32, value),
-    Datatype.F64: lambda value: FloatImmValue(FloatingType.f64, value),
-  }[datatype](value)
+  scalarTy = toTinyTCType(datatype)
+  literal = FloatImmValue if isinstance(scalarTy.ty, FloatingType) else IntImmValue
+  return literal(scalarTy, value)

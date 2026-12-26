@@ -1,7 +1,7 @@
 # Copyright (C) 2024 Intel Corporation
 # SPDX-License-Identifier: BSD-3-Clause
 
-from ..common import TensorDescription, IndexedTensorDescription, BatchedOperationsAux, TinytcKernelArgument, TinytcScalarKernelArgument, TinytcWrapper, makeMemrefType, makeBatchType, makeLoad
+from ..common import TensorDescription, IndexedTensorDescription, BatchedOperationsAux, TinytcKernelArgument, TinytcScalarKernelArgument, TinytcWrapper, makeMemrefType, makeBatchType, makeLoad, toTinyTCType, toTinyTCImmediate
 from ..cache import TinytcWriter
 from ..tiny_tensor_language import *
 
@@ -47,7 +47,7 @@ class CopyScaleAddTinytc:
             csa_bb = RegionBuilder()
             a = csa_bb.add(SubviewInst(A, A_offset_list, A_size_list))
             b = csa_bb.add(SubviewInst(B, B_offset_list, B_size_list))
-            beta = csa_bb.add(ConstantInst(toTinyTCImmediate(ty, d.beta)))
+            beta = csa_bb.add(ConstantInst(toTinyTCImmediate(d.result.datatype, d.beta)))
             csa_bb.add(AxpbyInst(trans, alpha, a, beta, b))
             csa_region = csa_bb.get_product()
 
@@ -96,10 +96,11 @@ class CopyScaleAddTinytc:
         kernel.name = f'copyscaleadd_{hash_}'
 
         args = [
-            TinytcScalarKernelArgument('alpha', str(d.alpha)),
-            TinytcKernelArgument('A', d.term.name, d.term.is_compute_constant,
+            TinytcScalarKernelArgument('alpha', d.result.datatype, str(d.alpha)),
+            TinytcKernelArgument('A', d.term.datatype, d.term.name,
+                                 d.term.is_compute_constant,
                                  d.term.is_temporary, False),
-            TinytcKernelArgument('B', d.result.name,
+            TinytcKernelArgument('B', d.result.datatype, d.result.name,
                                  d.result.is_compute_constant,
                                  d.result.is_temporary, True)
         ]

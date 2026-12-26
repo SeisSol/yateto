@@ -17,7 +17,7 @@ from .descriptor import GemmDescriptor
 from ...gemm_configuration import BLASlike, CodeGenerator, GemmForge, tinytc
 from ..common import BatchedOperationsAux, KernelAttributes, TinytcKernelArgument, TinytcScalarKernelArgument, TinytcWrapper, toTinyTCType, toTinyTCImmediate, immediateValue
 from ..tiny_tensor_language import *
-from ...type import Datatype
+from ...type import AddressingMode, Datatype
 
 
 # Optional modules
@@ -247,7 +247,7 @@ class GemmGen(object):
       offset_a = self._offset(term=d.leftTerm, offset2=(m.start, k.start), transpose=d.transA)
       offset_b = self._offset(term=d.rightTerm, offset2=(k.start, n.start), transpose=d.transB)
       offset_c = self._offset(term=d.result, offset2=(m.start, n.start), transpose=False)
-      args = [TinytcScalarKernelArgument('alpha', str(gemm['alpha'])),
+      args = [TinytcScalarKernelArgument('alpha', d.result.datatype, str(gemm['alpha'])),
               call_arg('A', d.leftTerm, False, offset_a),
               call_arg('B', d.rightTerm, False, offset_b),
               call_arg('C', d.result, True, offset_c)]
@@ -831,23 +831,18 @@ def tinytcGemmGen(arch, gd):
   T = lambda x: Transpose.t if x else Transpose.n
   tA = T(gd['transA'])
   tB = T(gd['transB'])
-  alphaV = gd['alpha']
-  betaV = gd['beta']
 
-  scalar_ty_a = toTinyTCType(ocA.datatype)
-  scalar_ty_b = toTinyTCType(ocB.datatype)
-  scalar_ty_c = toTinyTCType(ocC.datatype)
-  alpha = bb.add(ConstantInst(toTinyTCImmediate(scalar_ty_c, alphaV))) if isinstance(alphaV, (int, float)) else LocalValue(scalar_ty_c, 'alpha')
-  Abatch = LocalValue(scalar_ty_a, 'Abatch')
-  Bbatch = LocalValue(scalar_ty_b, 'Bbatch')
-  Cbatch = LocalValue(scalar_ty_c, 'Cbatch')
+  alpha = LocalValue(scalar_type(opC), 'alpha')
+  Abatch = LocalValue(data_type(opA), 'Abatch')
+  Bbatch = LocalValue(data_type(opB), 'Bbatch')
+  Cbatch = LocalValue(data_type(opC), 'Cbatch')
   kernel = Function('gemm', [alpha, Abatch, Bbatch, Cbatch], None)
   bb = RegionBuilder()
   gid = bb.add(GroupIdInst())
   A = bb.add(load_inst(opA, Abatch, gid))
   B = bb.add(load_inst(opB, Bbatch, gid))
   C = bb.add(load_inst(opC, Cbatch, gid))
-  beta = bb.add(ConstantInst(toTinyTCImmediate(scalar_ty_c, betaV))) if isinstance(betaV, (int, float)) else LocalValue(scalar_ty_c, 'beta')
+  beta = bb.add(ConstantInst(toTinyTCImmediate(opC.datatype, gd['beta'])))
   bb.add(GemmInst(tA, tB, alpha, A, B, beta, C))
   kernel.body = bb.get_product()
   AssignIdentifiers().visit(kernel)

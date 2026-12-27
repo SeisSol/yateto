@@ -191,6 +191,39 @@ class TestGeneratedCode:
         assert 'std::numeric_limits<double>::infinity()' in code
 
 
+class TestLiteralOperands:
+    """A literal counts as what it is written against, as a Python number next to an array does in
+    NumPy, and as an entry of any other tensor where it is written against nothing."""
+
+    @pytest.mark.parametrize('expression, expected', [
+        (lambda A, B, I: yf.where(yf.greater(A, B), 2.5, -0.5), Datatype.F64),
+        (lambda A, B, I: yf.where(yf.greater(A, B), 1, 0), Datatype.F64),
+        (lambda A, B, I: yf.where(yf.greater(A, B), True, False), Datatype.BOOL),
+        (lambda A, B, I: yf.where(yf.greater(A, 0.0), I, 0), Datatype.I32),
+        (lambda A, B, I: yf.add(yf.greater(A, B), 1.0), Datatype.F64),
+        (lambda A, B, I: yf.mul(I, 2), Datatype.I32),
+        (lambda A, B, I: yf.mul(I, 2.0), Datatype.I32),
+        (lambda A, B, I: yf.add(I, 0.5), Datatype.F64),
+        (lambda A, B, I: yf.minimum(I, float('inf')), Datatype.F64),
+    ])
+    def test_the_datatype_is_that_of_what_it_is_written_against(self, arch, expression, expected):
+        A = Tensor('A', (N, N)); B = Tensor('B', (N, N)); out = Tensor('out', (N, N))
+        I = Tensor('I', (N, N), datatype=Datatype.I32)
+        kernel = Kernel('k', out['ij'] <= expression(A['ij'], B['ij'], I['ij']))
+        kernel.prepareUntilUnitTest(arch)
+        assert kernel.ast[0][1].datatype == expected
+        kernel.prepareUntilCodeGen(BoundingBoxCostEstimator, False)
+        assert kernel.ast[0][1].datatype == expected
+
+    def test_a_choice_between_two_literals_is_a_factor(self, arch):
+        A = Tensor('A', (N, N)); B = Tensor('B', (N, N)); out = Tensor('out', (N, N))
+        kernel = Kernel('k', out['ij'] <= yf.mul(A['ij'], yf.where(yf.greater(A['ij'], B['ij']), 2.5, -0.5)))
+        kernel.prepareUntilUnitTest(arch)
+        kernel.prepareUntilCodeGen(BoundingBoxCostEstimator, False)
+        factor = kernel.ast[0][1][1]
+        assert factor.datatype == Datatype.F64
+
+
 class TestFlopCounts:
     def test_a_reduction_counts_its_additions(self, arch):
         A = Tensor('A', (N, N)); s = Tensor('s', ())

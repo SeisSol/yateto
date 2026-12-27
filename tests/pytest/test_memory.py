@@ -431,6 +431,11 @@ class TestNotWrittenAddresses:
         assert sorted(view.notWrittenAddresses(BoundingBox([Range(0, 17), Range(0, 2)]))) == \
             [base.address((18, 0)), base.address((19, 0)), base.address((18, 1)), base.address((19, 1))]
 
+    def test_what_is_not_stored_cannot_be_written(self):
+        layout = DenseMemoryLayout((4, 4))
+        with pytest.raises(AssertionError, match='choose that one first'):
+            layout.notWrittenAddresses(BoundingBox([Range(0, 8), Range(0, 4)]))
+
 
 class TestAlignmentArchIsCarriedByTheLayout:
     """Two architectures at once.

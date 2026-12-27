@@ -127,6 +127,15 @@ class Datatype(Enum):
       return value
     return float(value)
 
+  def holds(self, value):
+    """Whether a number stays what it is in this datatype, but for the rounding of a fraction."""
+    if self.isFloat():
+      return True
+    if self.isBool():
+      return isinstance(value, bool)
+    value = self.asnumber(value)
+    return isinstance(value, int) or value.is_integer()
+
   def safeint(self, value):
     # allow inf/-inf to be treated as int: saturate at the type's own limits
     lo, hi = self.limits()

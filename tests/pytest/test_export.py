@@ -117,6 +117,21 @@ class TestExporterRegistration:
         assert reductions
         assert all(op['optype'] == 'Add' for op in reductions)
 
+    def test_a_reduction_states_how_far_its_operand_goes(self, tensors):
+        # only the first two rows of C hold anything: a fold that looks at the
+        # storage alone does not learn that the others are zero
+        spp = np.zeros((N, N + 1), dtype=bool)
+        spp[:2, :] = True
+        C = Tensor('C', (N, N + 1), spp=spp)
+        collector = export([tensors['scalar'][''] <= yf.max(C['ij'], 'ij')])
+        reductions = [op for op in collector.operations if op['type'] == 'reduction']
+        assert reductions
+        sizes = {'i': N, 'j': N + 1}
+        for op in reductions:
+            assert op['extents'] == [sizes[index] for index in op['args'][0]['indices']]
+        first = [op for op in reductions if len(op['args'][0]['indices']) == 2]
+        assert first, 'one of the folds reads C itself'
+
 
 class TestRankZeroTensors:
     """Condition variables and scalar reduction results are rank-0."""

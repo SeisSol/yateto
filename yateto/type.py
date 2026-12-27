@@ -882,6 +882,37 @@ class Tensor(IdentifiedType):
     """
     return True if self._values else False
 
+  def conflictWith(self, other, arch):
+    """What keeps this tensor and `other` from sharing a definition and a table of values in the
+    generated code, in words; or None.
+
+    Tensors built twice from the same data do share them, and so do occurrences of a tensor that
+    are addressed differently (see inMemory).
+    """
+    if self._shape != other._shape:
+      return f'the shapes {self._shape} and {other._shape}'
+    if self.getDatatype(arch) != other.getDatatype(arch):
+      return f'the data types {self.getDatatype(arch)} and {other.getDatatype(arch)}'
+    for mine, others in ((self._spp, other._spp), (self._groupSpp, other._groupSpp)):
+      if mine is not others and not np.array_equal(mine.as_ndarray(), others.as_ndarray()):
+        return 'different sparsity patterns'
+    if not self._sameValues(other):
+      return 'different values'
+    for device in (False, True):
+      mine, others = self.layoutFor(device), other.layoutFor(device)
+      if type(mine) is not type(others) or not mine == others:
+        return f'the memory layouts {mine} and {others}{" on the device" if device else ""}'
+    return None
+
+  def _sameValues(self, other):
+    mine, others = self._values or {}, other._values or {}
+    if mine is others or mine == others:
+      return True
+    # (the same number may be spelled in two ways)
+    return mine.keys() == others.keys() \
+       and all(value == others[entry] or float(value) == float(others[entry])
+               for entry, value in mine.items())
+
   def __eq__(self, other):
     if not isinstance(other, Tensor):
       return NotImplemented

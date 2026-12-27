@@ -132,6 +132,7 @@ class MergeScalarMultiplications(LivenessPass):
         va = cfg[i-1]
         if not va.isCopy() and not va.isCompound() and ua.copied() == va.result \
            and ua.result.datatype == va.result.datatype \
+           and va.hasTrivialScalar() and va.resultCompatible(ua.result) \
            and (va.result, ua.getGuard()) not in analysis.live[i+1]:
           va.scalar = ua.scalar
           va.result = ua.result

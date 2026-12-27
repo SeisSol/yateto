@@ -217,7 +217,7 @@ class TestElementwise:
         assert body.count('#pragma omp simd') == 1
         assert '_tmp' not in body
         assert f'double const _v0 = A[1*_i + {N}*_j] + B[1*_i + {N}*_j];' in body
-        assert f'yateto::max(_v0, D[1*_i + {N}*_j])' in body
+        assert f'yateto::max<double>(_v0, D[1*_i + {N}*_j])' in body
 
     def test_a_nest_reads_no_buffer_for_its_intermediates(self):
         A = Tensor('A', (N, N))

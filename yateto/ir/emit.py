@@ -247,7 +247,7 @@ class CppEmitter:
     args = [self._operand(arg) for arg in value.args]
     if isinstance(value.operation, CBinaryOperatorMixin) and len(args) == 2:
       return f'{args[0]} {value.operation.cppname()} {args[1]}'
-    return value.operation.callstr(*args)
+    return value.operation.callstrAs(value.datatype, *args)
 
   def _operand(self, value):
     """An operand of an operation, parenthesised where it has to be.

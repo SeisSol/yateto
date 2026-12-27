@@ -1109,6 +1109,10 @@ class MemoryLayoutView(MemoryLayout):
     if self.index not in positionsI and self.index not in positionsJ:
       return self.base.unfold(indices, I, J, Z)
 
+    # the group with the first axis becomes the rows, as in the base
+    if positionsI[0] > positionsJ[0]:
+      positionsJ, positionsI = positionsI, positionsJ
+
     newIndex = 0 if self.index in positionsI else 1
     positions = [positionsI, positionsJ][newIndex]
     assert positions[-1] == self.index

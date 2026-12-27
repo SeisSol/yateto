@@ -637,7 +637,7 @@ class UnitTestFactory(KernelFactory):
     resultTerm = self._formatTerm(result, term.indices)
 
     argTerms = [self._formatTerm(operand, operand.indices) for operand in arguments]
-    termTerm = term.optype.callstr(*term.fillTerms(argTerms))
+    termTerm = term.optype.callstrAs(term.datatype, *term.fillTerms(argTerms))
 
     return self._conditional(condition, self._statement(
       result, arguments, add, scalar,

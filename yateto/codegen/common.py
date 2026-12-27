@@ -83,10 +83,6 @@ def loopRanges(term: IndexedTensorDescription, loopIndices):
   return {index: bbox[position] for position, index in enumerate(term.indices)
           if index in wanted}
 
-def testLoopRangesEqual(A, B):
-  overlap = A.keys() & B.keys()
-  return all([A[index] == B[index] for index in overlap])
-
 def testLoopRangesAContainedInB(A, B):
   if any(rng.size() == 0 for rng in A.values()):
     # there is no entry at all, hence none outside

@@ -355,7 +355,7 @@ class TestNarrowOperands:
             kernels[f'{name}Added'] = u['i'] <= u['i'] + fold(P['ij'], 'j')
             kernels[f'{name}Whole'] = u['i'] <= u['i'] + fold(A['ij'], 'j')
         code = run_unit_tests(kernels)
-        assert 'yateto::max(_acc, 0.0)' in code and 'u[1*_i] = _acc * 0.0;' in code
+        assert 'yateto::max<double>(_acc, 0.0)' in code and 'u[1*_i] = _acc * 0.0;' in code
 
 
 class TestZeroScale:
@@ -391,7 +391,7 @@ class TestZeroScale:
         code = self.emit(arch, out['ij'] <= yf.maximum(B['ij'], 0.0 * A['ij']), tmp_path)
         body = code[code.index('k::execute'):]
         # max(b, 0) is not b: the operand is gone, the operation is not
-        assert 'yateto::max(' in body
+        assert 'yateto::max<double>(' in body
         assert ', 0.0)' in body
         assert 'A[' not in body
 

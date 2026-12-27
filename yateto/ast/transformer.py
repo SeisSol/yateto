@@ -170,7 +170,8 @@ class FindContractions(Transformer):
   Only the (*, +) ring is folded: that is the one the GEMM backends implement.
   A reduction over any other operation -- a boolean semiring, say -- stays a
   Reduction over an Elementwise and is generated as loops, which keeps a
-  non-arithmetic ring from being handed to BLAS.
+  non-arithmetic ring from being handed to BLAS. So does a sum over an index
+  that only one of the factors has: no GEMM contracts it.
   """
 
   @staticmethod
@@ -190,9 +191,9 @@ class FindContractions(Transformer):
     while self.isSummation(child):
       sumIndices = sumIndices.union(child.sumIndexName())
       child = child.term()
-    if self.isProduct(child):
+    if self.isProduct(child) and all(sumIndices <= set(factor.indices) for factor in child):
       return Contraction(node.indices, self.visit(child[0]), self.visit(child[1]), sumIndices)
-    return node
+    return self.generic_visit(node)
 
 class SelectIndexPermutations(Transformer):
   def __init__(self, permutationVariants):
@@ -389,10 +390,10 @@ class SetDatatype(Transformer):
     """What the literal operands of an Elementwise count as.
 
     Of the datatype of the tensors they are written against. Where there are
-    none, as with both branches of a choice, or where that datatype cannot hold
-    them, as a fraction next to integers, they are numbers like the entries of
-    a tensor that states no datatype: in the one of the architecture. That is
-    what NumPy does with a Python number next to an array, too.
+    none, as with both branches of a choice, or where that datatype does not
+    hold them, as a float next to integers, they are numbers like the entries
+    of a tensor that states no datatype: in the one of the architecture. That
+    is what NumPy does with a Python number next to an array, too.
     """
     literals = [template for template in node.termTemplate if template is not None]
     prevailing = node.optype.literalDatatype(types)

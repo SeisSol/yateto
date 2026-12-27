@@ -56,6 +56,14 @@ class Operation:
     def datatypeResult(self, argtypes):
         return promote(argtypes)
 
+    def literalDatatype(self, argtypes):
+        """Datatype of the operand that a literal is written against, given those of all operands.
+
+        `argtypes` holds None for the literals. The answer is None if they are
+        written against nothing but one another.
+        """
+        return next((t for t in argtypes if t is not None), None)
+
     def sparsityResult(self, spps):
         """Sparsity pattern of the result, given the (already aligned) operand patterns.
 
@@ -413,6 +421,9 @@ class Ternary(Operation):
         assert argtypes[0] == argtypes[1], \
             f'Both branches of a ternary must agree: {argtypes[0]} vs. {argtypes[1]}'
         return argtypes[0]
+    def literalDatatype(self, argtypes):
+        # a branch is written against the other one: the condition is no value
+        return super().literalDatatype(argtypes[:2])
     def sparsityResult(self, spps):
         # the condition contributes no value; either branch may be taken
         return _unionSpp(spps[:2])

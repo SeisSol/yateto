@@ -402,7 +402,9 @@ class DenseMemoryLayout(MemoryLayout):
     if writeBB == self._bbox:
       return []
 
-    assert writeBB in self._bbox
+    assert writeBB in self._bbox, \
+      f'{writeBB} is written, but only {self._bbox} is stored. A tensor takes its layout from the ' \
+      'architecture in use when it is made: choose that one first (useArchitectureIdentifiedBy).'
     re = [range(r.start, r.stop) for r in self._bbox]
     we = set(itertools.product(*[range(w.start, w.stop) for w in writeBB]))
     return [self.address(e) for e in itertools.product(*re) if e not in we]

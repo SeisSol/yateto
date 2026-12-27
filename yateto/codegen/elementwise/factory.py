@@ -9,7 +9,7 @@ from ...ops import Operation
 import numpy as np
 
 class Description(object):
-  def __init__(self, alpha, add: bool, optype: Operation, result: IndexedTensorDescription, terms, termTemplate, nodeTermIndices):
+  def __init__(self, alpha, add: bool, optype: Operation, result: IndexedTensorDescription, terms, termTemplate, nodeTermIndices, datatype):
     self.alpha = alpha
     self.add = add
     self.result = result
@@ -17,6 +17,8 @@ class Description(object):
     self.optype = optype
     self.termTemplate = termTemplate
     self.nodeTermIndices = nodeTermIndices
+    # what the operation gives, whatever the result keeps it as
+    self.datatype = datatype
 
     # a sparse operand is emitted by unrolling, not by an address expression:
     # its addressString is empty by design
@@ -36,15 +38,15 @@ class Description(object):
     #       a narrower pattern than the axis it sits on, and so does anything
     #       computed from one. Where an operand stops, its value is a
     #       structural zero, and the generator spells it as a literal.
+    #       Nor does an operand have to end where the result does: a product
+    #       with something narrower is zero in what lies beyond, and is not
+    #       computed there.
     self.termRanges = [loopRanges(term, self.result.indices) for term in self.terms]
     self.loopRanges = dict(rR)
     #       That an index letter carries one extent throughout is settled
     #       during index deduction, so the ranges here differ in their bounds
     #       and not in what they address.
     if not any(self.isSparse):
-      for term, termRange in zip(self.terms, self.termRanges):
-        assert testLoopRangesAContainedInB(termRange, rR), \
-          f'Operand {term.name} exceeds the result\'s loop ranges.'
       for index, rng in rR.items():
         self.loopRanges[index] = self._liveRange(index, rng)
 

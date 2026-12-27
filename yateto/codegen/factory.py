@@ -482,7 +482,8 @@ class OptimizedKernelFactory(KernelFactory):
       terms = [IndexedTensorDescription.fromNode(argument, term) for argument, term in zip(arguments, node)],
       optype = node.optype,
       termTemplate = node.termTemplate,
-      nodeTermIndices = node.nodeTermIndices
+      nodeTermIndices = node.nodeTermIndices,
+      datatype = node.datatype
     )
     generator = elementwise.generator(self._arch, description, self._target)
     return self._conditional(condition, lambda: generator.generate(self._cpp, routineCache))
@@ -588,7 +589,7 @@ class UnitTestFactory(KernelFactory):
     resultTerm = self._formatTerm(result, node.indices)
 
     argTerms = [self._formatTerm(argument, term.indices) for argument, term in zip(arguments, node)]
-    termTerm = node.optype.callstr(*node.fillTerms(argTerms))
+    termTerm = node.optype.callstrAs(node.datatype, *node.fillTerms(argTerms))
 
     return self._conditional(condition, lambda: self._simpleBody(resultTerm, termTerm, add, scalar, node.indices))
 

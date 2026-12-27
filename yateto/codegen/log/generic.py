@@ -100,6 +100,10 @@ class Generic(object):
     Aeqspp = self._reduce(d.leftTerm, A, AmemLayout, fixed)
     Beqspp = self._reduce(d.rightTerm, B, BmemLayout, fixed)
     Ceqspp = self._reduce(d.result, C, CmemLayout, fixed)
+    if Ceqspp.count_nonzero() == 0:
+      # an operand that has been computed keeps the entries that the product
+      # has no use for
+      return None, None
 
     if fixed:
       Aeqspp, Beqspp = self._meeting(Aeqspp, Beqspp, Ceqspp)

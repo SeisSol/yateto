@@ -247,6 +247,11 @@ class ProgramAction(object):
     return self.variables() | self.guardVariables()
 
   def maySubstitute(self, when, by, result = True, term = True):
+    # Between two datatypes a copy is a conversion, and that is not one to
+    # leave out: whoever reads the copy counts on the values it holds.
+    if when.datatype != by.datatype:
+      return False
+
     maySubsTerm = self.term.maySubstitute(when, by)
     maySubsResult = self.result.maySubstitute(when, by)
 

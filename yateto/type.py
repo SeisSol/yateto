@@ -128,13 +128,16 @@ class Datatype(Enum):
     return float(value)
 
   def holds(self, value):
-    """Whether a number stays what it is in this datatype, but for the rounding of a fraction."""
+    """Whether a number of Python, next to values of this datatype, counts as one of them.
+
+    A float does not count as an integer, a whole one like 3.0 neither: a
+    quotient of an integer and 3.0 has a fraction.
+    """
     if self.isFloat():
       return True
     if self.isBool():
       return isinstance(value, bool)
-    value = self.asnumber(value)
-    return isinstance(value, int) or value.is_integer()
+    return isinstance(value, int)
 
   def safeint(self, value):
     # allow inf/-inf to be treated as int: saturate at the type's own limits
@@ -567,7 +570,7 @@ class ScalarExpression:
       if isinstance(operand, Tensor):
         return name(operand)
       return self.datatype(arch).literal(operand)
-    return self.optype.callstr(*[spell(operand) for operand in self.operands])
+    return self.optype.callstrAs(self.datatype(arch), *[spell(operand) for operand in self.operands])
 
   def _key(self):
     return (self.optype, tuple(o._key() if isinstance(o, ScalarExpression) else o

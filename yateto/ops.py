@@ -53,6 +53,10 @@ class Operation:
     def callstr(self, *args) -> str:
         raise NotImplementedError()
 
+    def callstrAs(self, datatype, *args) -> str:
+        """As `callstr`, for a result of `datatype`, which C++ as a rule finds by itself."""
+        return self.callstr(*args)
+
     def datatypeResult(self, argtypes):
         return promote(argtypes)
 
@@ -233,7 +237,15 @@ class Abs(ZeroPreservingMixin, _FloatFunction):
     NPFUN, CPPNAME = staticmethod(np.abs), 'std::abs'
 
 
-class Max(CFunctionMixin, BinaryArgsMixin, CommutativeMonoidMixin, ZeroPreservingMixin, Operation):
+class _Extremum(CFunctionMixin, BinaryArgsMixin, CommutativeMonoidMixin, ZeroPreservingMixin, Operation):
+    """Common base for the larger and the smaller one of two values."""
+    def callstrAs(self, datatype, *args):
+        # Without a type of its own, the function gives that of its first
+        # argument: 0 for the larger one of 0 and 0.5.
+        return f'{self.cppname()}<{datatype.ctype()}>({", ".join(str(arg) for arg in args)})'
+
+
+class Max(_Extremum):
     def neutral(self, datatype=None):
         if datatype is not None and datatype.isBool():
             return False
@@ -248,7 +260,7 @@ class Max(CFunctionMixin, BinaryArgsMixin, CommutativeMonoidMixin, ZeroPreservin
         # NOTE: the builtin max() is ambiguous on arrays
         return np.maximum(args[0], args[1])
 
-class Min(CFunctionMixin, BinaryArgsMixin, CommutativeMonoidMixin, ZeroPreservingMixin, Operation):
+class Min(_Extremum):
     def neutral(self, datatype=None):
         if datatype is not None and datatype.isBool():
             return True

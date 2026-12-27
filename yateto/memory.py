@@ -1019,6 +1019,9 @@ class MemoryLayoutView(MemoryLayout):
   def __eq__(self, other):
     return self.storage() == other.storage() and self.relranges() == other.relranges()
 
+  def hasValue(self, entry):
+    return self.base.hasValue(self.relidx(entry))
+
   def address(self, entry):
     return self.base.address(self.relidx(entry))
 
@@ -1078,6 +1081,10 @@ class MemoryLayoutView(MemoryLayout):
 
     if self.index not in positionsI and self.index not in positionsJ:
       return self.base.unfold(indices, I, J, Z)
+
+    # the group with the first axis becomes the rows, as in the base
+    if positionsI[0] > positionsJ[0]:
+      positionsJ, positionsI = positionsI, positionsJ
 
     newIndex = 0 if self.index in positionsI else 1
     positions = [positionsI, positionsJ][newIndex]

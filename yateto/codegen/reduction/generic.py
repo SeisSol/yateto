@@ -31,13 +31,15 @@ class Generic(object):
           with cpp.For(f'int {sumIndex} = {d.sumLoopRange.start}; {sumIndex} < {d.sumLoopRange.stop}; ++{sumIndex}'):
             cpp(f'{accumulator} = {call};')
 
-          # `add` accumulates into the target:
-          #   target = target (op) alpha*reduction
+          if d.sumLoopRange.size() < d.term.indices.indexSize(d.sumIndex) \
+             and d.optype.neutral(datatype) != 0:
+            # the operand is zero in the rest of the index, which a sum does not
+            # notice but a maximum does
+            cpp(f'{accumulator} = {d.optype.callstr(accumulator, datatype.literal(0))};')
+
+          # whatever is folded, `add` adds what comes out to the target
           scaled = accumulator if d.alpha == 1.0 else f'{scaleFactor(datatype, d.alpha)} * {accumulator}'
-          if d.add:
-            cpp(f'{target} = {d.optype.callstr(target, scaled)};')
-          else:
-            cpp(f'{target} = {scaled};')
+          cpp(f'{target} {"+=" if d.add else "="} {scaled};')
 
         flop = d.sumLoopRange.size()
         if d.alpha != 1.0: flop += 1

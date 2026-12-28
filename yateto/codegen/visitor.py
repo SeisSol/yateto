@@ -99,6 +99,10 @@ class KernelGenerator(object):
     else:
       return self.deduce_single_scalar(action.scalar)
 
+  def _scalarName(self, scalar):
+    """What the generated code calls a scalar that the caller sets."""
+    return scalar.name()
+
   def _generateScalarPrologue(self, cpp, cfg):
     """Compute every scalar-only expression up front.
 
@@ -109,7 +113,8 @@ class KernelGenerator(object):
     """
     for scalar in DerivedScalarsList().visit(cfg):
       datatype = scalar.getDatatype(self._arch)
-      cpp(f'{datatype.ctype()} const {scalar.name()} = {scalar.expression.ccode(self._arch)};')
+      value = scalar.expression.ccode(self._arch, self._scalarName)
+      cpp(f'{datatype.ctype()} const {scalar.name()} = {value};')
 
   def generate(self, cpp, cfg, factory,  routineCache, gemm_cfg):
     hwFlops = FlopCount()
@@ -983,6 +988,10 @@ class UnitTestGenerator(KernelGenerator):
 
   def __init__(self, arch):
     super().__init__(arch)
+
+  def _scalarName(self, scalar):
+    # the test holds every member of a family in a variable of its own
+    return self._tensorNameS(scalar)
 
   def deduce_single_scalar(self, scalar):
     if scalar is None:

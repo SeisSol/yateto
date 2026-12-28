@@ -248,9 +248,9 @@ class MemoryLayout(ABC):
     return sys.maxsize
 
   def storesOutside(self, rowRange, colRange):
-    """Whether the layout stores entries in the columns `colRange` outside the
-    rows `rowRange`, which `entries` lists as well. Only a layout that keeps
-    whole columns does."""
+    """Whether the layout stores values of entries outside the rows `rowRange`
+    among those of the columns `colRange` (see `countedEntries` of the sparse
+    layouts). A dense one has a stride for them."""
     return False
 
   def sparsityBlockShape(self):
@@ -304,7 +304,8 @@ class DenseMemoryLayout(MemoryLayout):
       warnings.warn('An aligned stride needs an architecture to align against: pass alignmentArch, or set a default with MemoryLayout.setAlignmentArch(arch).', UserWarning)
 
   def alignedStride(self):
-    """Whether the distance between two columns is a multiple of the alignment.
+    """Whether the distance between two columns is a multiple of the alignment,
+    and a row on one if and only if its number is.
 
     A tensor without axes has no columns and hence no such distance. That is
     not a promise that happens to be false, it is the absence of one, and the
@@ -314,7 +315,9 @@ class DenseMemoryLayout(MemoryLayout):
       return False
     ldOk = self._stride[0] == 1 and (len(self._stride) == 1 or self._alignmentArch.checkAlignment(self._stride[1]))
     localOk = self._alignmentArch.checkAlignment(self._bbox[0].stop - self._bbox[0].start)
-    return ldOk and localOk
+    # the first row stored lies on a multiple, whatever its number
+    startOk = self._alignmentArch.checkAlignment(self._bbox[0].start)
+    return ldOk and localOk and startOk
 
   def mayVectorizeDim(self, dim):
     if self._alignmentArch is None or dim >= len(self._bbox):
@@ -384,7 +387,9 @@ class DenseMemoryLayout(MemoryLayout):
     if writeBB == self._bbox:
       return []
 
-    assert writeBB in self._bbox
+    assert writeBB in self._bbox, \
+      f'{writeBB} is written, but only {self._bbox} is stored. A tensor takes its layout from the ' \
+      'architecture in use when it is made: choose that one first (useArchitectureIdentifiedBy).'
     re = [range(r.start, r.stop) for r in self._bbox]
     we = set(itertools.product(*[range(w.start, w.stop) for w in writeBB]))
     return [self.address(e) for e in itertools.product(*re) if e not in we]
@@ -617,8 +622,9 @@ class CSCMemoryLayout(MemoryLayout):
     return len(find) == 1
 
   def subtensorOffset(self, topLeftEntry):
+    """Where the values of a window begin that `entries` counts: with the first
+    one of its first column, whichever row it is in."""
     assert topLeftEntry in self._bbox
-    assert topLeftEntry[0] <= self._bbox[0].start
     return self._colPtr[ topLeftEntry[1] ]
 
   def storesOutside(self, rowRange, colRange):
@@ -626,11 +632,21 @@ class CSCMemoryLayout(MemoryLayout):
                for col in colRange for i in range(self._colPtr[col], self._colPtr[col+1]))
 
   def entries(self, rowRange, colRange):
-    assert self._bbox[0].start >= rowRange.start
+    """All entries of the columns `colRange` in the order of their values, relative
+    to the corner of the window: also those outside the rows `rowRange`, above
+    them with a negative row."""
     e = list()
     for col in colRange:
       e.extend([(self._rowIndex[i]-rowRange.start, col-colRange.start) for i in range(self._colPtr[col], self._colPtr[col+1])])
     return e
+
+  def countedEntries(self, rowRange, colRange):
+    """See `PatternMemoryLayout.countedEntries`; `entries` lists those outside the
+    rows already. No pattern has the ones above the window."""
+    entries = self.entries(rowRange, colRange)
+    if not entries or any(row < 0 for row, _ in entries):
+      return None
+    return int(self._colPtr[colRange.start]), entries
 
   def entriesRel(self, *rng):
     entries = self.entries(*rng)
@@ -676,7 +692,9 @@ class CSCMemoryLayout(MemoryLayout):
     comp = self.fromSpp(spp, alignStride=self.aligned, alignmentArch=self._alignmentArch)
 
     bboxOk = comp._bbox in self._bbox
-    sppOk = set(comp.entries(comp._bbox[0], comp._bbox[1])).issubset(set(self.entries(comp._bbox[0], comp._bbox[1])))
+    # from the first row on, as a layout may start before the pattern does
+    rows = Range(0, comp._bbox[0].stop)
+    sppOk = set(comp.entries(rows, comp._bbox[1])).issubset(set(self.entries(rows, comp._bbox[1])))
 
     # TODO: also check CSC compatibility?
     # rowIndexOk = np.array_equal(self._rowIndex[:len(comp._rowIndex)], comp._rowIndex)
@@ -788,6 +806,41 @@ class PatternMemoryLayout(MemoryLayout):
     offset = self.subtensorOffset(tuple(r.start for r in rng))
     return [(self._pattern[ex] - 1 - offset, tuple(e - r.start for e,r in zip(ex, rng))) for ex in self._nonzeros if
       all(e >= r.start and e < r.stop for e,r in zip(ex, rng))]
+
+  def countedEntries(self, rowRange, colRange):
+    """The entries of a window of a sparse matrix as a tool has to be told them
+    that finds their values by counting: column by column, the rows of each
+    ascending.
+
+    Returns the position of the value of the first entry, and the entries. Where
+    the layout keeps values of rows outside the window between those of two
+    columns, the first of these columns has as many entries below the window,
+    which a tool counts and does not read. None where the values of one column
+    lie apart, or in another order: no pattern tells that. The slices through a
+    sparse tensor of a higher rank are such matrices. None as well where the
+    window has no entry."""
+    first = None
+    counted = []
+    behind = column = 0
+    for entry in self._nonzeros:
+      row, col = entry
+      if not (rowRange.start <= row < rowRange.stop and colRange.start <= col < colRange.stop):
+        continue
+      position = int(self._pattern[entry]) - 1
+      if first is None:
+        first = behind = position
+      between = position - behind
+      if between < 0 or (between > 0 and col == column):
+        return None
+      counted.extend((rowRange.size() + i, column - colRange.start) for i in range(between))
+      counted.append((row - rowRange.start, col - colRange.start))
+      behind = position + 1
+      column = col
+    return None if first is None else (first, counted)
+
+  def storesOutside(self, rowRange, colRange):
+    counted = self.countedEntries(rowRange, colRange)
+    return counted is not None and any(row >= rowRange.size() for row, _ in counted[1])
 
   def alignedStride(self):
     return self.aligned
@@ -954,8 +1007,10 @@ class MemoryLayoutView(MemoryLayout):
 
   def relranges(self):
     starts, ends = self.base.relranges()
-    starts[self.index] = max(starts[self.index], self.start)
-    ends[self.index] = min(ends[self.index], self.end)
+    # start and end count from where the base starts, which may be a view itself
+    first = starts[self.index]
+    starts[self.index] = first + self.start
+    ends[self.index] = min(ends[self.index], first + self.end)
     return starts, ends
 
   def __contains__(self, bbox):
@@ -964,6 +1019,9 @@ class MemoryLayoutView(MemoryLayout):
   def __eq__(self, other):
     return self.storage() == other.storage() and self.relranges() == other.relranges()
 
+  def hasValue(self, entry):
+    return self.base.hasValue(self.relidx(entry))
+
   def address(self, entry):
     return self.base.address(self.relidx(entry))
 
@@ -971,7 +1029,9 @@ class MemoryLayoutView(MemoryLayout):
     return self.base.subtensorOffset(self.relidx(topLeftEntry))
 
   def alignedStride(self):
-    return self.base.alignedStride() and (self.index != 0 or self._alignmentArch.checkAlignment(self.end - self.start))
+    # rows count from the start of the window, so it has to be on a multiple, too
+    return self.base.alignedStride() and (self.index != 0 or (
+      self._alignmentArch.checkAlignment(self.start) and self._alignmentArch.checkAlignment(self.end - self.start)))
 
   def fromSpp(self):
     # cannot be implemented. Call should result in error.
@@ -1022,6 +1082,10 @@ class MemoryLayoutView(MemoryLayout):
     if self.index not in positionsI and self.index not in positionsJ:
       return self.base.unfold(indices, I, J, Z)
 
+    # the group with the first axis becomes the rows, as in the base
+    if positionsI[0] > positionsJ[0]:
+      positionsJ, positionsI = positionsI, positionsJ
+
     newIndex = 0 if self.index in positionsI else 1
     positions = [positionsI, positionsJ][newIndex]
     assert positions[-1] == self.index
@@ -1038,17 +1102,27 @@ class MemoryLayoutView(MemoryLayout):
     return MemoryLayoutView(self.base.withDummyDimension(front), index, self.start, self.end)
 
   def defuse(self, fusedRange, indices, I):
-    positions = indices.positions(I)
-    if self.index in positions:
-      assert positions[-1] == self.index
-      size = fusedRange.stop - fusedRange.start
-      assert size % (self.end - self.start) == 0
-      slicesize = size // (self.end - self.start)
+    """The ranges of the indices `I` which the range of them fused stands for.
 
-      newFusedRange = Range(slicesize * self.start, slicesize * self.end)
-      return self.base.defuse(newFusedRange, indices, I)
-    else:
+    Both count from the start of the window, as the shapes and the entries of
+    a view do; and the range may end before the window does, where the pattern
+    leaves out the last entries.
+    """
+    positions = indices.positions(I)
+    if self.index not in positions:
       return self.base.defuse(fusedRange, indices, I)
+
+    assert positions[-1] == self.index
+
+    shape = self.base.shape()
+    offset = self.start
+    for p in positions[:-1]:
+      offset *= shape[p]
+
+    ranges = self.base.defuse(Range(fusedRange.start + offset, fusedRange.stop + offset), indices, I)
+    index = indices[self.index]
+    ranges[index] = Range(ranges[index].start - self.start, ranges[index].stop - self.start)
+    return ranges
 
   def stride(self):
     # pass through
@@ -1089,7 +1163,8 @@ class MemoryLayoutView(MemoryLayout):
     return self.base.storage()
 
   def permuted(self, permutation):
-    return MemoryLayoutView(self.base.permuted(permutation), permutation[self.index], self.start, self.end)
+    # axis i of the result is axis permutation[i] of this layout, so the window moves to where its axis goes
+    return MemoryLayoutView(self.base.permuted(permutation), tuple(permutation).index(self.index), self.start, self.end)
 
   def _shiftedRanges(self, rng):
     return [Range(r.start + self.start, r.stop + self.start) if self.index == i else r
@@ -1097,6 +1172,9 @@ class MemoryLayoutView(MemoryLayout):
 
   def entries(self, *rng):
     return self.base.entries(*self._shiftedRanges(rng))
+
+  def countedEntries(self, *rng):
+    return self.base.countedEntries(*self._shiftedRanges(rng))
 
   def storesOutside(self, *rng):
     return self.base.storesOutside(*self._shiftedRanges(rng))

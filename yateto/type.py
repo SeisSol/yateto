@@ -127,6 +127,18 @@ class Datatype(Enum):
       return value
     return float(value)
 
+  def holds(self, value):
+    """Whether a number of Python, next to values of this datatype, counts as one of them.
+
+    A float does not count as an integer, a whole one like 3.0 neither: a
+    quotient of an integer and 3.0 has a fraction.
+    """
+    if self.isFloat():
+      return True
+    if self.isBool():
+      return isinstance(value, bool)
+    return isinstance(value, int)
+
   def safeint(self, value):
     # allow inf/-inf to be treated as int: saturate at the type's own limits
     lo, hi = self.limits()
@@ -472,6 +484,36 @@ class Tensor(IdentifiedType):
     """
     return True if self._values else False
 
+  def conflictWith(self, other, arch):
+    """What keeps this tensor and `other` from sharing a definition and a table of values in the
+    generated code, in words; or None.
+
+    Tensors built twice from the same data do share them, and so do occurrences of a tensor that
+    are addressed differently (see inMemory).
+    """
+    if self._shape != other._shape:
+      return f'the shapes {self._shape} and {other._shape}'
+    if self.getDatatype(arch) != other.getDatatype(arch):
+      return f'the data types {self.getDatatype(arch)} and {other.getDatatype(arch)}'
+    for mine, others in ((self._spp, other._spp), (self._groupSpp, other._groupSpp)):
+      if mine is not others and not np.array_equal(mine.as_ndarray(), others.as_ndarray()):
+        return 'different sparsity patterns'
+    if not self._sameValues(other):
+      return 'different values'
+    if type(self._memoryLayout) is not type(other._memoryLayout) \
+       or not self._memoryLayout == other._memoryLayout:
+      return f'the memory layouts {self._memoryLayout} and {other._memoryLayout}'
+    return None
+
+  def _sameValues(self, other):
+    mine, others = self._values or {}, other._values or {}
+    if mine is others or mine == others:
+      return True
+    # (the same number may be spelled in two ways)
+    return mine.keys() == others.keys() \
+       and all(value == others[entry] or float(value) == float(others[entry])
+               for entry, value in mine.items())
+
   def __eq__(self, other):
     if not isinstance(other, Tensor):
       return NotImplemented
@@ -520,14 +562,15 @@ class ScalarExpression:
         types.append(operand.getDatatype(arch))
     return promote(types) if types else arch.datatype
 
-  def ccode(self, arch):
+  def ccode(self, arch, name=lambda scalar: scalar.name()):
+    """The expression in C++. ``name`` spells the scalars it reads."""
     def spell(operand):
       if isinstance(operand, ScalarExpression):
-        return operand.ccode(arch)
+        return operand.ccode(arch, name)
       if isinstance(operand, Tensor):
-        return operand.name()
+        return name(operand)
       return self.datatype(arch).literal(operand)
-    return self.optype.callstr(*[spell(operand) for operand in self.operands])
+    return self.optype.callstrAs(self.datatype(arch), *[spell(operand) for operand in self.operands])
 
   def _key(self):
     return (self.optype, tuple(o._key() if isinstance(o, ScalarExpression) else o

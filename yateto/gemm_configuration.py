@@ -25,28 +25,37 @@ class Sparsity:
   as well: their values lie among the ones the GEMM reads, so a tool has to
   step over them by the pattern the layout stores.
 
+  `scattered` says that the values of a column do not lie one behind the other,
+  as in a slice through a sparse tensor of a higher rank. A tool that knows the
+  pattern of an operand and counts its values does not find them.
+
   `constant` says whether the values of a sparse operand are known when the
   code is generated. A tool that builds them into its routine reads nothing of
   the operand, so neither the tiles of its pattern nor how it is stored are
   any concern of it.
   """
 
-  __slots__ = ('blockShape', 'outside', 'constant')
+  __slots__ = ('blockShape', 'outside', 'constant', 'scattered')
 
-  def __init__(self, blockShape=None, outside=False, constant=False):
+  def __init__(self, blockShape=None, outside=False, constant=False, scattered=False):
     self.blockShape = blockShape
     self.outside = outside
     self.constant = constant
+    self.scattered = scattered
 
   @classmethod
   def of(cls, memoryLayout, rows=None, cols=None, constant=False):
     """The sparsity of an operand stored in `memoryLayout`; given the rows and
     columns of it a GEMM multiplies, also whether it stores entries outside
-    them (see `outside`), and whether its values are known (see `constant`)."""
+    them (see `outside`) or their values apart (see `scattered`), and whether
+    its values are known (see `constant`)."""
     if not memoryLayout.isSparse():
       return cls(None)
-    outside = rows is not None and cols is not None and memoryLayout.storesOutside(rows, cols)
-    return cls(tuple(memoryLayout.sparsityBlockShape()), outside, bool(constant))
+    window = rows is not None and cols is not None
+    return cls(tuple(memoryLayout.sparsityBlockShape()),
+               outside=window and memoryLayout.storesOutside(rows, cols),
+               constant=bool(constant),
+               scattered=window and memoryLayout.countedEntries(rows, cols) is None)
 
   @property
   def dense(self):
@@ -65,16 +74,18 @@ class Sparsity:
   def __repr__(self):
     if self.dense:
       return 'Sparsity(dense)'
-    return 'Sparsity{}{}{}'.format(self.blockShape,
-                                   ', entries outside' if self.outside else '',
-                                   ', constant' if self.constant else '')
+    return 'Sparsity{}{}{}{}'.format(self.blockShape,
+                                     ', entries outside' if self.outside else '',
+                                     ', constant' if self.constant else '',
+                                     ', scattered' if self.scattered else '')
 
   def __eq__(self, other):
     return isinstance(other, Sparsity) and self.blockShape == other.blockShape \
-      and self.outside == other.outside and self.constant == other.constant
+      and self.outside == other.outside and self.constant == other.constant \
+      and self.scattered == other.scattered
 
   def __hash__(self):
-    return hash((self.blockShape, self.outside, self.constant))
+    return hash((self.blockShape, self.outside, self.constant, self.scattered))
 
 DENSE = Sparsity(None)
 
@@ -307,7 +318,7 @@ class LIBXSMM(CodeGenerator):
     # The generator takes the pattern of a sparse operand as all of it, within
     # the rows of the GEMM: it rejects entries outside them, and could not
     # step over their values either.
-    if sparseA.outside or sparseB.outside:
+    if sparseA.outside or sparseB.outside or sparseA.scattered or sparseB.scattered:
       return False
     return self.archSupported() and not (sparseA and sparseB) and (not transA and not transB) and alpha == 1.0 and beta in [0.0, 1.0] and target == 'cpu' and (self._equalType(datatypeA, datatypeB, datatypeC) or (self._equalType(datatypeA, datatypeB, datatypeC, (Datatype.I16,)) and not sparseA and not sparseB))
 
@@ -337,21 +348,43 @@ class PSpaMM(CodeGenerator):
     itself."""
     return not sparseA.dense and sparseA.constant and bool(self.capabilities().get('abake'))
 
+  def masked(self, baked, sparseB, datatype):
+    """The architectures on which a routine takes rows that fill a part of a
+    vector even where there are no masks for whole kernels. For an A whose
+    values it builds in (`baked`), PSpaMM has a kernel of its own (ELLPACK),
+    for a dense B in single and double precision, whose loads and stores of the
+    last rows are masked on AVX2 as well."""
+    if not baked or sparseB or datatype not in [Datatype.F32, Datatype.F64]:
+      return ()
+    return tuple(self.capabilities().get('ellpack', ()))
+
+  def tiled(self, baked, sparseB):
+    """Whether PSpaMM has to be told to work through A in tiles: left to
+    itself, it may take the kernel above for an A whose values it builds in
+    (`baked`), and stops there where B is sparse as well."""
+    return baked and sparseB and 'blocked' in self.capabilities().get('aformat', ())
+
   def archSupported(self):
     supported_set = {'rvv128', 'rvv256', 'rvv512', 'rvv1024', 'rvv2048', 'rvv4096', 'thunderx2t99', 'knl', 'skx', 'a64fx', 'hsw', 'naples', 'rome', 'milan', 'bergamo', 'turin', 'neon', 'sve128', 'sve256', 'sve512', 'sve1024', 'sve2048', 'apple-m1', 'apple-m2', "apple-m3", "apple-m4", 'avx2-128', 'avx2-256', 'avx10-128', 'avx10-256', 'avx10-512', 'lsx', 'lasx'}
     return self._arch.host_name.lower() in supported_set
 
   def supported(self, m, n, k, sparseA, sparseB, transA, transB, alpha,
                 beta, alignedA, alignedC, datatypeA, datatypeB, datatypeC, target):
+    from .codegen.gemm.gemmgen import pspammArch
+    baked = self.bakes(sparseA)
+    if pspammArch(self._arch.host_name.lower(), m, datatypeC, self.masked(baked, not sparseB.dense, datatypeC)) is None:
+      return False
     # NOTE: PSpaMM 0.3.0+ supports SIMD-aligned block sparsity in A (which is currently covered by sparseA + alignedA)
     # also, it supports for AVX512/10 and SVE unaligned matmuls in 0.3.1
     noAlign = self._arch.host_name.lower() in {'thunderx2t99', 'knl', 'skx', 'a64fx', 'bergamo', 'turin', 'sve128', 'sve256', 'sve512', 'sve1024', 'sve2048', 'avx10-128', 'avx10-256', 'avx10-512'}
     # PSpaMM vectorizes over rows of A: it needs whole `alignedReals`-row
     # columns, and move_register_block() raises NotImplementedError otherwise,
     # but for an A whose values it builds in, which it lays out itself.
-    baked = self.bakes(sparseA)
     vectorTile = (self._arch.alignedReals, 1)
     if not baked and not sparseA.respects(vectorTile):
+      return False
+    # it finds the values of a sparse operand that it reads by counting
+    if sparseB.scattered or (sparseA.scattered and not baked):
       return False
     alignment = (not sparseA.dense) and (alignedA or baked) \
              or sparseA.dense and (noAlign or alignedA)

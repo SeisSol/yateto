@@ -31,6 +31,15 @@ if _REPO_ROOT not in sys.path:
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture(autouse=True)
+def noArchitectureIsLeft():
+    """What a test sets for the layouts to align against ends with the test."""
+    from yateto.memory import MemoryLayout
+
+    yield
+    MemoryLayout.DEFAULT_ALIGNMENT_ARCH = None
+
+
 @pytest.fixture
 def arch():
     """A host architecture used when passes need alignment info.
@@ -40,12 +49,8 @@ def arch():
     test so no state leaks between tests.
     """
     from yateto import useArchitectureIdentifiedBy
-    from yateto.memory import MemoryLayout
 
-    a = useArchitectureIdentifiedBy("dhsw")
-    yield a
-    # Reset the default alignment architecture to keep tests hermetic.
-    MemoryLayout.DEFAULT_ALIGNMENT_ARCH = None
+    yield useArchitectureIdentifiedBy("dhsw")
 
 
 @pytest.fixture
@@ -97,5 +102,61 @@ def run_ast_pipeline(arch):
         ast = StrengthReduction(BoundingBoxCostEstimator).visit(ast)
         ast = SetSparsityPattern().visit(ast)
         return ast
+
+    return _run
+
+
+@pytest.fixture
+def run_unit_tests(tmp_path):
+    """Generate kernels without GEMM tools, compile them, and run the unit
+    tests yateto generates for them, which compare what each of them computes
+    with plain loops over its formula.  Returns the code of the kernels.
+    The options are those of ``Generator.generate``.
+    """
+    import pathlib
+    import re
+    import shutil
+    import subprocess
+
+    from yateto import Generator, useArchitectureIdentifiedBy
+    from yateto.gemm_configuration import GeneratorCollection
+
+    if shutil.which('c++') is None:
+        pytest.skip('needs a C++ compiler')
+
+    def _run(kernels, arch='dhsw', **options):
+        out = tmp_path / 'gen'
+        (out / 'cxxtest').mkdir(parents=True)
+        generator = Generator(useArchitectureIdentifiedBy(arch))
+        for name, kernel in kernels.items():
+            generator.add(name, kernel)
+        generator.generate(str(out), gemm_cfg=GeneratorCollection([]), **options)
+        (out / 'cxxtest' / 'TestSuite.h').write_text("""
+#pragma once
+#include <cstdio>
+namespace CxxTest { struct TestSuite { static inline int failures = 0; }; }
+#define TS_ASSERT_LESS_THAN(a, b) \\
+  if (!((a) < (b))) { std::printf("%s: %g\\n", __func__, static_cast<double>(a)); ++CxxTest::TestSuite::failures; }
+""")
+        tests = re.findall(r'void (test\w+)\(\)', (out / 'KernelTest.t.h').read_text())
+        assert len(tests) == len(kernels)
+        calls = '\n'.join(f'  suite.{test}();' for test in tests)
+        (tmp_path / 'main.cpp').write_text(f"""
+#include "KernelTest.t.h"
+int main() {{
+  yateto::unit_test::KernelTestSuite suite;
+{calls}
+  return CxxTest::TestSuite::failures > 0;
+}}
+""")
+        include = pathlib.Path(__file__).resolve().parents[2] / 'include'
+        sources = [str(out / name) for name in ('init.cpp', 'tensor.cpp', 'kernel.cpp', 'pool.cpp', 'subroutine.cpp')]
+        built = subprocess.run(['c++', '-std=c++17', '-O1', '-fopenmp-simd', f'-I{include}', f'-I{out}',
+                                str(tmp_path / 'main.cpp'), *sources, '-o', str(tmp_path / 'run')],
+                               capture_output=True, text=True)
+        assert built.returncode == 0, built.stderr[-3000:]
+        ran = subprocess.run([str(tmp_path / 'run')], capture_output=True, text=True)
+        assert ran.returncode == 0, ran.stdout
+        return (out / 'kernel.cpp').read_text()
 
     return _run

@@ -1,5 +1,5 @@
 from .affine import Affine
-from .core import Entries, Op, Region, ValueOp
+from .core import Buffer, Entries, Op, Region, ValueOp
 
 
 class Const(ValueOp):
@@ -274,6 +274,11 @@ class If(Op):
 
   def regions(self):
     return (self.region,)
+
+  def touches(self):
+    """The buffers the condition is decided on, which deciding it reads."""
+    values = [value for value in self.condition.variables() if not value.isPassedByValue()]
+    return [Buffer.fromDescription(value) for value in sorted(values, key=str)]
 
   def __repr__(self):
     return f'If({self.condition!r})'

@@ -13,6 +13,7 @@ from __future__ import annotations
 import io
 import contextlib
 import pathlib
+import re
 import tempfile
 
 import numpy as np
@@ -220,6 +221,21 @@ class TestStaysCorrect:
         mean = Scalar('mean')
         body = emit([C['ij'] <= yf.add(mean * A['ij'], yf.sqrt(B['ij']))])
         assert 'mean' in body
+
+    def test_a_guard_reads_the_temporary_it_is_decided_on(self):
+        """No loop loads it, so by the loops alone nobody would need it, and
+        its storage would be free for others before the last guard."""
+        A, B, C, D, E = (Tensor(name, (N, N)) for name in 'ABCDE')
+        flag = Tensor('flag', (), datatype=Datatype.BOOL, temporary=True)
+        S = Tensor('S', (N, N), temporary=True)
+        body = emit([flag[''] <= yf.any(yf.greater(A['ij'], B['ij']), 'ij'),
+                     yf.assignIf(flag[''], C['ij'], yf.sqrt(A['ij'])),
+                     S['ij'] <= A['ik'] * B['kj'],
+                     D['ij'] <= S['ik'] * B['kj'],
+                     yf.assignIf(flag[''], E['ij'], yf.sqrt(B['ij']))])
+        storage = dict(re.findall(r'(\w+) = reinterpret_cast<\w+\*>\((\w+)\);', body))
+        assert re.search(r'flag\[0\] = ', body)
+        assert storage['flag'] != storage['S']
 
 
 class TestReductionStep:

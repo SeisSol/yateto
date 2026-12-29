@@ -160,6 +160,8 @@ def _dropDeadStores(region):
         opaque = True
       else:
         read |= op.names()
+    elif isinstance(op, If):
+      read |= {buffer.name for buffer in op.touches()}
   if opaque:
     return
 
@@ -209,7 +211,7 @@ def buffers(region):
   for op in region.walk():
     if isinstance(op, (Load, Store, Memset, Pointer)):
       found.setdefault(op.buffer.name, op.buffer)
-    elif isinstance(op, Call) and op.states():
+    elif isinstance(op, If) or (isinstance(op, Call) and op.states()):
       for buffer in op.touches():
         found.setdefault(buffer.name, buffer)
   return found

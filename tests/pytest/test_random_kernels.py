@@ -32,7 +32,9 @@ class Kernel:
         self.matrices = [Tensor('A', (N, N)), Tensor('B', (N, N)), Tensor('P', (N, N), spp=block),
                          Tensor('Q', (N, N), spp=scattered, memoryLayoutClass=CSCMemoryLayout)]
         self.vectors = [Tensor('a', (N,)), Tensor('b', (N,))]
-        self.scalar, self.flag = Scalar('s'), Tensor('f', (), datatype=Datatype.BOOL)
+        self.scalar, self.flags = Scalar('s'), [Tensor('f', (), datatype=Datatype.BOOL)]
+        #: conditions that the kernel finds out by itself
+        self.conditions = [Tensor(name, (), temporary=True, datatype=Datatype.BOOL) for name in 'gh']
         #: whatever can be written, and those of it that hold no value before
         self.targets = {2: [Tensor(name, (N, N)) for name in 'CDE'], 1: [Tensor(name, (N,)) for name in 'cd']}
         self.temporaries = {2: [Tensor(name, (N, N), temporary=True) for name in 'ST'],
@@ -110,6 +112,12 @@ class Kernel:
 
     def statement(self):
         rng = self.rng
+        if self.conditions and rng.random() < 0.15:
+            condition = self.conditions.pop()
+            decide = rng.choice([yf.any, yf.all])
+            decision = decide(yf.greater(self.matrix('ij'), self.term('ij', 1)), 'ij')
+            self.flags.append(condition)
+            return condition[''] <= decision
         rank = rng.choice([2, 2, 2, 1])
         indices = 'ij'[:rank]
         target = rng.choice(self.targets[rank])
@@ -132,7 +140,7 @@ class Kernel:
         if rng.random() < 0.3:
             value = target[indices] + value
         if rng.random() < 0.2:
-            return yf.assignIf(self.flag[''], target[indices], value)
+            return yf.assignIf(rng.choice(self.flags)[''], target[indices], value)
         return target[indices] <= value
 
     def statements(self):

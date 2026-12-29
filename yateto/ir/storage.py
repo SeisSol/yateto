@@ -1,6 +1,6 @@
 """Which temporaries share storage, and how much of it there is."""
 
-from .ops import Call, Load, Memset, Pointer, Store
+from .ops import Call, If, Load, Memset, Pointer, Store
 
 
 def assign(region):
@@ -74,6 +74,8 @@ def _nested(op):
 def _buffers(op):
   if isinstance(op, (Load, Store, Memset, Pointer)):
     return [op.buffer]
+  if isinstance(op, If):
+    return op.touches()
   if isinstance(op, Call):
     return op.touches() if op.states() else [None]
   return []

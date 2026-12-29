@@ -174,10 +174,13 @@ class CppEmitter:
   def _emitFold(self, fold):
     """An accumulator, a loop over the index, and a combination per step."""
     name = self._name(fold)
-    neutral = fold.operation.neutralLiteral(fold.datatype)
-    self._cpp(f'{fold.datatype.ctype()} {name} = {neutral};')
+    running = fold.running or fold.datatype
+    neutral = running.literal(fold.operation.neutral(fold.datatype))
+    self._cpp(f'{running.ctype()} {name} = {neutral};')
     index = f'{self._prefix}{fold.index.name}'
     domain = fold.domain
+    if fold.simd:
+      self._cpp(f'#pragma omp simd reduction({fold.operation.cppname()}:{name})')
     with self._cpp.For(
         f'int {index} = {domain.start}; {index} < {domain.stop}; ++{index}'):
       self._emitRegion(fold.region, scoped=True)

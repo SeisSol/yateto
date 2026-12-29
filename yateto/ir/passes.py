@@ -104,6 +104,7 @@ def _cloneOp(op, pinned, mapping):
     return copy
   if isinstance(op, Fold):
     copy = Fold(op.index, op.domain, op.operation, Region(), op.datatype, op.name)
+    copy.simd, copy.running = op.simd, op.running
     copy.region.extend(_clone(op.region, pinned, mapping))
     return copy
   if isinstance(op, Yield):

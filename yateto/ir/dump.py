@@ -72,7 +72,8 @@ class _Dump:
               f'{simd}')
     if isinstance(op, Fold):
       return (f'{self._value(op)} = fold {op.index.name} in '
-              f'[{op.domain.start}, {op.domain.stop}) over {op.operation}')
+              f'[{op.domain.start}, {op.domain.stop}) over {op.operation}'
+              f'{" simd" if op.simd else ""}')
     if isinstance(op, Yield):
       return f'yield {self._value(op.value)}'
     if isinstance(op, Pointer):

@@ -26,17 +26,12 @@ class Description(object):
     self.prefetchName = prefetchName
     self.pointwise = pointwise
 
-    rA = loopRanges(self.leftTerm, self.loopIndices)
-    rB = loopRanges(self.rightTerm, self.loopIndices)
-    rC = loopRanges(self.result, self.loopIndices)
-    assert testLoopRangesEqual(rA, rB)
-    assert testLoopRangesAContainedInB(rA, rC)
-    assert testLoopRangesAContainedInB(rB, rC)
-
-    rC.update(rA)
-    rC.update(rB)
-
-    self.loopRanges = rC
+    # An index of the loops runs over what all that have it hold something at:
+    # an operand can reach further than the other one, or than the result.
+    self.loopRanges = dict()
+    for term in (self.result, self.leftTerm, self.rightTerm):
+      for index, rng in loopRanges(term, self.loopIndices).items():
+        self.loopRanges[index] = rng & self.loopRanges.get(index, rng)
 
     self.innerLoopIndices = self.loopIndices - self.result.indices
     self.outerLoopIndices = self.loopIndices - self.innerLoopIndices

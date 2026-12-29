@@ -12,7 +12,9 @@ class MergeScalarMultiplications(object):
       ua = cfg[i].action
       if ua.isRHSVariable() and not ua.isCompound() and ua.scalar is not None:
         va = cfg[i-1].action
-        if va.isRHSExpression() and not va.isCompound() and ua.term == va.result:
+        if va.isRHSExpression() and not va.isCompound() and ua.term == va.result \
+           and ua.result.datatype == va.result.datatype \
+           and va.hasTrivialScalar() and va.term.resultCompatible(ua.result):
           va.scalar = ua.scalar
           va.result = ua.result
           # the merged action now performs ua's store, so it inherits ua's guard

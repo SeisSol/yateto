@@ -6,7 +6,7 @@ from functools import wraps
 from yateto import Tensor
 from .ast.cost import BoundingBoxCostEstimator
 from .ast.node import Node
-from .ast.visitor import ComputeOptimalFlopCount, FindIndexPermutations, FindTensors, FindPrefetchCapabilities, UseDeviceLayouts
+from .ast.visitor import ComputeOptimalFlopCount, FindIndexPermutations, FindPrefetchCapabilities, UseDeviceLayouts, ListTensors
 from .ast.transformer import *
 from .codegen.cache import *
 from .codegen.datacache import DataCache
@@ -543,24 +543,35 @@ class Generator(object):
       else:
         kernel_family_dict[family.namespace] = [family]
 
-    # Mapping basename -> tensor
+    # Mapping name -> tensor. A name stands for one definition and one table of
+    # values in the generated code. The kernels may each have built an object
+    # of their own for it, but where these differ, all but one of the kernels
+    # would work with what belongs to another.
     tensors = dict()
+    users = dict()
+    def addTensor(tensor, user):
+      name = tensor.nameWithNamespace()
+      known = tensors.get(name)
+      if known is not None and known is not tensor:
+        conflict = known.conflictWith(tensor, self._arch)
+        if conflict is not None:
+          where = f'in {users[name]}' if users[name] == user else f'in {users[name]} and in {user}'
+          raise ValueError(f'Two different tensors have the name {name}, with {conflict} ({where}). '
+                           f'Give one of them another name.')
+      tensors[name] = tensor
+      users.setdefault(name, user)
     scalars = set()
 
-    # Mapping namespace -> (basename -> tensor)
-    tensors_dict = collections.defaultdict(dict)
-
     for tensor in include_tensors:
-      tensors[tensor.name()] = tensor
-      tensors_dict[tensor.namespace][tensor.name()] = tensor
+      addTensor(tensor, 'include_tensors')
     for kernel in self._kernels:
-        tensors.update( FindTensors().visit(kernel.ast) )
-        tensors_dict[''].update( FindTensors().visit(kernel.ast) )
-        scalars.update(ScalarsSet().visit(kernel.cfg))
+      for tensor in ListTensors().visit(kernel.ast):
+        addTensor(tensor, f'the kernel {kernel.name}')
+      scalars.update(ScalarsSet().visit(kernel.cfg))
     for family in self._kernelFamilies.values():
       for group, kernel in family.items():
-        tensors.update( FindTensors().visit(kernel.ast) )
-        tensors_dict[''].update( FindTensors().visit(kernel.ast) )
+        for tensor in ListTensors().visit(kernel.ast):
+          addTensor(tensor, f'the kernel {kernel.name}')
         scalars.update(ScalarsSet().visit(kernel.cfg))
 
     # Which members a tensor family has, before a line of it is written: how a

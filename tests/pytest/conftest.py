@@ -31,6 +31,15 @@ if _REPO_ROOT not in sys.path:
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture(autouse=True)
+def noArchitectureIsLeft():
+    """What a test sets for the layouts to align against ends with the test."""
+    from yateto.memory import MemoryLayout
+
+    yield
+    MemoryLayout.DEFAULT_ALIGNMENT_ARCH = None
+
+
 @pytest.fixture
 def arch():
     """A host architecture used when passes need alignment info.
@@ -40,12 +49,8 @@ def arch():
     test so no state leaks between tests.
     """
     from yateto import useArchitectureIdentifiedBy
-    from yateto.memory import MemoryLayout
 
-    a = useArchitectureIdentifiedBy("dhsw")
-    yield a
-    # Reset the default alignment architecture to keep tests hermetic.
-    MemoryLayout.DEFAULT_ALIGNMENT_ARCH = None
+    yield useArchitectureIdentifiedBy("dhsw")
 
 
 @pytest.fixture
@@ -106,6 +111,7 @@ def run_unit_tests(tmp_path):
     """Generate kernels without GEMM tools, compile them, and run the unit
     tests yateto generates for them, which compare what each of them computes
     with plain loops over its formula.  Returns the code of the kernels.
+    The options are those of ``Generator.generate``.
     """
     import pathlib
     import re
@@ -118,13 +124,13 @@ def run_unit_tests(tmp_path):
     if shutil.which('c++') is None:
         pytest.skip('needs a C++ compiler')
 
-    def _run(kernels, arch='dhsw'):
+    def _run(kernels, arch='dhsw', **options):
         out = tmp_path / 'gen'
         (out / 'cxxtest').mkdir(parents=True)
         generator = Generator(useArchitectureIdentifiedBy(arch))
         for name, kernel in kernels.items():
             generator.add(name, kernel)
-        generator.generate(str(out), gemm_cfg=GeneratorCollection([]))
+        generator.generate(str(out), gemm_cfg=GeneratorCollection([]), **options)
         (out / 'cxxtest' / 'TestSuite.h').write_text("""
 #pragma once
 #include <cstdio>

@@ -9,6 +9,7 @@ from .log import LoG
 from . import opt
 from .cost import ShapeCostEstimator, ProductsAsGemms
 from .. import aspp
+from ..type import Datatype
 
 # Similar as ast.NodeTransformer
 class Transformer(Visitor):
@@ -169,7 +170,8 @@ class FindContractions(Transformer):
   Only the (*, +) ring is folded: that is the one the GEMM backends implement.
   A reduction over any other operation -- a boolean semiring, say -- stays a
   Reduction over an Elementwise and is generated as loops, which keeps a
-  non-arithmetic ring from being handed to BLAS.
+  non-arithmetic ring from being handed to BLAS. So does a sum over an index
+  that only one of the factors has: no GEMM contracts it.
   """
 
   @staticmethod
@@ -189,9 +191,9 @@ class FindContractions(Transformer):
     while self.isSummation(child):
       sumIndices = sumIndices.union(child.sumIndexName())
       child = child.term()
-    if self.isProduct(child):
+    if self.isProduct(child) and all(sumIndices <= set(factor.indices) for factor in child):
       return Contraction(node.indices, self.visit(child[0]), self.visit(child[1]), sumIndices)
-    return node
+    return self.generic_visit(node)
 
 class SelectIndexPermutations(Transformer):
   def __init__(self, permutationVariants):
@@ -374,18 +376,38 @@ class SetDatatype(Transformer):
 
     An Elementwise may carry literal operands, which are templates rather than
     children. Asking the children alone shifts every operand after a literal
-    into the wrong slot, so the literals are filled back in here. A literal
-    takes the datatype of the first tensor-valued operand, which is the type it
-    is written against.
+    into the wrong slot, so the literals are filled back in here.
     """
     childTypes = self._childTypes(node)
     if not hasattr(node, 'nodeTermIndices'):
       return childTypes
-    prevailing = childTypes[0] if childTypes else None
-    types = []
-    for position, index in enumerate(node.nodeTermIndices):
-      types.append(prevailing if index is None else childTypes[index])
-    return types
+    types = [None if index is None else childTypes[index] for index in node.nodeTermIndices]
+    if None in types:
+      node.literalDatatype = self._literalDatatype(node, types)
+    return [node.literalDatatype if t is None else t for t in types]
+
+  def _literalDatatype(self, node, types):
+    """What the literal operands of an Elementwise count as.
+
+    Of the datatype of the tensors they are written against. Where there are
+    none, as with both branches of a choice, or where that datatype does not
+    hold them, as a float next to integers, they are numbers like the entries
+    of a tensor that states no datatype: in the one of the architecture. That
+    is what NumPy does with a Python number next to an array, too.
+    """
+    literals = [template for template in node.termTemplate if template is not None]
+    prevailing = node.optype.literalDatatype(types)
+    if node.scalingOperands() is not None:
+      # a factor that the result cannot hold gets refused when it is written
+      return prevailing
+    if prevailing is None and all(isinstance(literal, bool) for literal in literals):
+      return Datatype.BOOL
+    if prevailing is not None and all(prevailing.holds(literal) for literal in literals):
+      return prevailing
+    if self.arch is not None:
+      return self.arch.datatype
+    # the first pass, which knows the architecture, has said so
+    return getattr(node, 'literalDatatype', prevailing)
 
   def visit_Elementwise(self, node):
     super().generic_visit(node)

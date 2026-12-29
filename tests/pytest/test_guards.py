@@ -148,10 +148,12 @@ class TestGuardEmission:
         a, _, _ = abc
         assert (Guard.literal(a) & Guard.literal(a)).ccode().count('a[0]') == 1
 
-    def test_emission_order_is_stable(self, abc):
-        a, b, _ = abc
-        assert (Guard.literal(a) & Guard.literal(b)).ccode() \
-            == (Guard.literal(b) & Guard.literal(a)).ccode()
+    def test_literals_are_read_in_the_order_they_were_joined(self, abc):
+        # where one is computed under the others, it holds no value without them
+        a, b, c = abc
+        guard = Guard.literal(c) & Guard.literal(a, polarity=False) & Guard.literal(b)
+        assert guard.ccode() == '(c[0]) && (!a[0]) && (b[0])'
+        assert (guard & Guard.literal(a, polarity=False)).ccode() == guard.ccode()
 
     def test_variables_are_reported(self, abc):
         a, b, _ = abc

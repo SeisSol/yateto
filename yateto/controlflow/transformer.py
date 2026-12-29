@@ -12,7 +12,9 @@ class MergeScalarMultiplications(object):
       ua = cfg[i].action
       if ua.isRHSVariable() and not ua.isCompound() and ua.scalar is not None:
         va = cfg[i-1].action
-        if va.isRHSExpression() and not va.isCompound() and ua.term == va.result:
+        if va.isRHSExpression() and not va.isCompound() and ua.term == va.result \
+           and ua.result.datatype == va.result.datatype \
+           and va.hasTrivialScalar() and va.term.resultCompatible(ua.result):
           va.scalar = ua.scalar
           va.result = ua.result
           # the merged action now performs ua's store, so it inherits ua's guard
@@ -24,8 +26,16 @@ class MergeScalarMultiplications(object):
     return cfg
 
 class LivenessAnalysis(object):
+  """Which variables hold a value at a program point that is still needed.
+
+  What a kernel writes into a tensor it was given is its result, so that is
+  live past the last action. A tensor the kernel has read for the last time is
+  free to be overwritten only if it is not one of those: SubstituteForward
+  computes in it instead of in a copy.
+  """
   def visit(self, cfg):
-    cfg[-1].live = LiveSet({})
+    results = [pp.action.result.viewed() for pp in cfg[:-1]]
+    cfg[-1].live = LiveSet({var: Guard.always() for var in results if var.isGlobal()})
     for i in reversed(range(len(cfg)-1)):
       action = cfg[i].action
       guard = action.getGuard()

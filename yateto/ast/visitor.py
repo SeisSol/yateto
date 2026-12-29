@@ -67,6 +67,15 @@ class ComputeOptimalFlopCount(Visitor):
       childFlops += self.visit(child)
     return childFlops + node.nonZeroFlops()
 
+class ListTensors(Visitor):
+  """The tensors an AST refers to, one entry per reference (cf. FindTensors, which goes by name)."""
+
+  def generic_visit(self, node):
+    return [tensor for child in node for tensor in self.visit(child)]
+
+  def visit_IndexedTensor(self, node):
+    return list(FindTensors().visit_IndexedTensor(node).values())
+
 class FindTensors(Visitor):
   def generic_visit(self, node):
     tensors = dict()

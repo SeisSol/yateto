@@ -80,8 +80,9 @@ class AST2ControlFlow(Visitor):
     return VariableView(var, ml, node.eqspp())
 
   def visit_Accumulate(self, node):
-    variables = [self.visit(child) for child in node]
-    assert len(variables) >= 1
+    # each variable along with the term it stands for, which knows its indices
+    summands = [(self.visit(child), child) for child in node]
+    assert len(summands) >= 1
 
     assert node.optype == ops.Add(), \
       f'{node} should have been folded into element-wise steps by FoldAccumulate.'
@@ -89,12 +90,12 @@ class AST2ControlFlow(Visitor):
     # A sum becomes a chain of accumulating stores rather than one n-ary
     # operation: that is what lets a GEMM write into the result with beta = 1
     # instead of into a temporary.
-    variables.sort(key=lambda var: int(not var.writable) + int(not var.isGlobal()))
+    summands.sort(key=lambda summand: int(not summand[0].writable) + int(not summand[0].isGlobal()))
 
     tmp = self._nextTemporary(node)
     add = False
-    for i,var in enumerate(variables):
-      rhs = self._addPermuteIfRequired(node.indices, node[i], var)
+    for var, term in summands:
+      rhs = self._addPermuteIfRequired(node.indices, term, var)
       action = ProgramAction(tmp, rhs, add, condition=self._guard[-1])
       self._addAction(action)
       add = True

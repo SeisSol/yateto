@@ -53,8 +53,20 @@ class Operation:
     def callstr(self, *args) -> str:
         raise NotImplementedError()
 
+    def callstrAs(self, datatype, *args) -> str:
+        """As `callstr`, for a result of `datatype`, which C++ as a rule finds by itself."""
+        return self.callstr(*args)
+
     def datatypeResult(self, argtypes):
         return promote(argtypes)
+
+    def literalDatatype(self, argtypes):
+        """Datatype of the operand that a literal is written against, given those of all operands.
+
+        `argtypes` holds None for the literals. The answer is None if they are
+        written against nothing but one another.
+        """
+        return next((t for t in argtypes if t is not None), None)
 
     def sparsityResult(self, spps):
         """Sparsity pattern of the result, given the (already aligned) operand patterns.
@@ -225,7 +237,15 @@ class Abs(ZeroPreservingMixin, _FloatFunction):
     NPFUN, CPPNAME = staticmethod(np.abs), 'std::abs'
 
 
-class Max(CFunctionMixin, BinaryArgsMixin, CommutativeMonoidMixin, ZeroPreservingMixin, Operation):
+class _Extremum(CFunctionMixin, BinaryArgsMixin, CommutativeMonoidMixin, ZeroPreservingMixin, Operation):
+    """Common base for the larger and the smaller one of two values."""
+    def callstrAs(self, datatype, *args):
+        # Without a type of its own, the function gives that of its first
+        # argument: 0 for the larger one of 0 and 0.5.
+        return f'{self.cppname()}<{datatype.ctype()}>({", ".join(str(arg) for arg in args)})'
+
+
+class Max(_Extremum):
     def neutral(self, datatype=None):
         if datatype is not None and datatype.isBool():
             return False
@@ -240,7 +260,7 @@ class Max(CFunctionMixin, BinaryArgsMixin, CommutativeMonoidMixin, ZeroPreservin
         # NOTE: the builtin max() is ambiguous on arrays
         return np.maximum(args[0], args[1])
 
-class Min(CFunctionMixin, BinaryArgsMixin, CommutativeMonoidMixin, ZeroPreservingMixin, Operation):
+class Min(_Extremum):
     def neutral(self, datatype=None):
         if datatype is not None and datatype.isBool():
             return True
@@ -404,6 +424,9 @@ class Ternary(Operation):
         assert argtypes[0] == argtypes[1], \
             f'Both branches of a ternary must agree: {argtypes[0]} vs. {argtypes[1]}'
         return argtypes[0]
+    def literalDatatype(self, argtypes):
+        # a branch is written against the other one: the condition is no value
+        return super().literalDatatype(argtypes[:2])
     def sparsityResult(self, spps):
         # the condition contributes no value; either branch may be taken
         return _unionSpp(spps[:2])

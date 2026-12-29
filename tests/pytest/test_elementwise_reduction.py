@@ -191,6 +191,39 @@ class TestGeneratedCode:
         assert 'std::numeric_limits<double>::infinity()' in code
 
 
+class TestLiteralOperands:
+    """A literal counts as what it is written against, as a Python number next to an array does in
+    NumPy, and as an entry of any other tensor where it is written against nothing."""
+
+    @pytest.mark.parametrize('expression, expected', [
+        (lambda A, B, I: yf.where(yf.greater(A, B), 2.5, -0.5), Datatype.F64),
+        (lambda A, B, I: yf.where(yf.greater(A, B), 1, 0), Datatype.F64),
+        (lambda A, B, I: yf.where(yf.greater(A, B), True, False), Datatype.BOOL),
+        (lambda A, B, I: yf.where(yf.greater(A, 0.0), I, 0), Datatype.I32),
+        (lambda A, B, I: yf.add(yf.greater(A, B), 1.0), Datatype.F64),
+        (lambda A, B, I: yf.mul(I, 2), Datatype.I32),
+        (lambda A, B, I: yf.mul(I, 2.0), Datatype.I32),
+        (lambda A, B, I: yf.add(I, 0.5), Datatype.F64),
+        (lambda A, B, I: yf.minimum(I, float('inf')), Datatype.F64),
+    ])
+    def test_the_datatype_is_that_of_what_it_is_written_against(self, arch, expression, expected):
+        A = Tensor('A', (N, N)); B = Tensor('B', (N, N)); out = Tensor('out', (N, N))
+        I = Tensor('I', (N, N), datatype=Datatype.I32)
+        kernel = Kernel('k', out['ij'] <= expression(A['ij'], B['ij'], I['ij']))
+        kernel.prepareUntilUnitTest(arch)
+        assert kernel.ast[0][1].datatype == expected
+        kernel.prepareUntilCodeGen(BoundingBoxCostEstimator, False)
+        assert kernel.ast[0][1].datatype == expected
+
+    def test_a_choice_between_two_literals_is_a_factor(self, arch):
+        A = Tensor('A', (N, N)); B = Tensor('B', (N, N)); out = Tensor('out', (N, N))
+        kernel = Kernel('k', out['ij'] <= yf.mul(A['ij'], yf.where(yf.greater(A['ij'], B['ij']), 2.5, -0.5)))
+        kernel.prepareUntilUnitTest(arch)
+        kernel.prepareUntilCodeGen(BoundingBoxCostEstimator, False)
+        factor = kernel.ast[0][1][1]
+        assert factor.datatype == Datatype.F64
+
+
 class TestFlopCounts:
     def test_a_reduction_counts_its_additions(self, arch):
         A = Tensor('A', (N, N)); s = Tensor('s', ())
@@ -301,6 +334,22 @@ class TestNarrowOperands:
         with pytest.raises(Exception, match='Index merge failed'):
             self.emit(arch, out['ic'] <= yf.add(wide['ic'], narrow['ic']), tmp_path)
 
+    def test_a_fold_takes_the_zeros_beyond_its_operand_into_account(self, run_unit_tests):
+        """The largest of some negative numbers and a zero is the zero."""
+        pattern = np.zeros((N, N), dtype=bool)
+        pattern[1:4, :2] = True
+        P, A, u = Tensor('P', (N, N), spp=pattern), Tensor('A', (N, N)), Tensor('u', (N,))
+        kernels = {}
+        for name, fold in {'max': yf.max, 'min': yf.min, 'prod': yf.prod, 'sum': yf.sum}.items():
+            kernels[name] = u['i'] <= fold(P['ij'], 'j')
+            kernels[f'{name}Negative'] = u['i'] <= fold(-1.0 * yf.abs(P['ij']), 'j')
+            kernels[f'{name}Added'] = u['i'] <= u['i'] + fold(P['ij'], 'j')
+            kernels[f'{name}Whole'] = u['i'] <= u['i'] + fold(A['ij'], 'j')
+        code = run_unit_tests(kernels)
+        # a sum does not notice zeros
+        assert '_acc = yateto::max(_acc, 0.0);' in code and '_acc = (_acc) + (0.0);' not in code
+
+
 
 class TestZeroScale:
     """A zero scale factor is a zero fill, and nothing at all where the result
@@ -335,7 +384,7 @@ class TestZeroScale:
         code = self.emit(arch, out['ij'] <= yf.maximum(B['ij'], 0.0 * A['ij']), tmp_path)
         body = code[code.index('k::execute'):]
         # max(b, 0) is not b: the operand is gone, the operation is not
-        assert 'yateto::max(' in body
+        assert 'yateto::max<double>(' in body
         assert ', 0.0)' in body
         assert 'A[' not in body
 
@@ -387,3 +436,22 @@ class TestSlicedOperandsOfASparseProduct:
         (view,) = list(slices(kernel.ast[0]))
         # T's two non-zeros in the window are in rows 1 and 4
         assert str(BoundingBox.fromSpp(view.eqspp())) == 'BoundingBox(Range(1, 5), Range(0, 2))'
+
+    @pytest.mark.parametrize('columns', [3, 4, 5])
+    def test_a_window_of_the_last_axis_leads_its_products(self, arch, tmp_path, columns):
+        """The indices of a product are sorted, upper case first: the window of
+        one column leads it. As wide as a vector, the axis under the window
+        lets the product have an aligned stride there, and the order of the
+        result turns it, by a cyclic permutation."""
+        Q, R = (Tensor(name, (3, 3, columns)) for name in 'QR')
+        n = Tensor('n', ())
+
+        def column(i):
+            return Q['stV'].subselect('V', i)
+
+        code = self.emit(arch, R['stV'].subselect('V', 1)
+                         <= column(1) - 2.0 * n[''] * (n[''] * column(1) + n[''] * column(2)),
+                         tmp_path)
+        body = code[code.index('k::execute'):]
+        # Q and R have 3 rows and 3 columns in front of the axis of the window
+        assert re.search(r'\bQ\[', body) and re.search(r'\bR\[', body)

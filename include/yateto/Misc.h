@@ -31,9 +31,10 @@ YATETO_HOSTDEVICE constexpr auto getMaxTmpMemRequired(const KernelType& /*kernel
 ///
 /// std::min and std::max take both arguments by the same type, so a kernel in
 /// single precision that compares against a literal does not compile: the
-/// literal is a double and there is no overload. The result takes the type of
-/// the first argument, which is the type the surrounding expression is in --
-/// the second is converted to it, exactly for a literal.
+/// literal is a double and there is no overload. The result has the type T, and
+/// both values are converted to it. A kernel names it, as in min<double>(0, x);
+/// where nobody does, it is the type of the first argument, so min(0, x) is an
+/// integer.
 template <typename T, typename U>
 constexpr T min(T first, U second) noexcept {
   const auto other = static_cast<T>(second);

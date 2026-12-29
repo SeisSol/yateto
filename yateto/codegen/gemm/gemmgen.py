@@ -17,7 +17,7 @@ from .descriptor import GemmDescriptor
 from ...gemm_configuration import BLASlike, CodeGenerator, GemmForge, tinytc
 from ..common import BatchedOperationsAux, KernelAttributes, TinytcKernelArgument, TinytcScalarKernelArgument, TinytcWrapper, toTinyTCType, toTinyTCImmediate, immediateValue
 from ..tiny_tensor_language import *
-from ...type import Datatype
+from ...type import AddressingMode, Datatype
 
 
 # Optional modules
@@ -94,11 +94,14 @@ class GemmGen(object):
       offset2 = offset2[::-1]
     return term.memoryLayout.subtensorOffset(topLeftEntry=offset2)
 
-  def _pointer(self, term, offset2, transpose):
-    o = self._offset(term, offset2, transpose)
-    if o > 0:
-      return '{} + {}'.format(term.name, o)
+  @staticmethod
+  def _at(term, position):
+    if position > 0:
+      return '{} + {}'.format(term.name, position)
     return term.name
+
+  def _pointer(self, term, offset2, transpose):
+    return self._at(term, self._offset(term, offset2, transpose))
 
   def generate(self, cpp, routineCache):
     d = self._descr
@@ -107,8 +110,8 @@ class GemmGen(object):
     ldB = 0 if d.isBCsc else d.rightTerm.memoryLayout.stridei(1)
     ldC = d.result.memoryLayout.stridei(1)
 
-    assert (d.transA and (k,m) in d.leftTerm.memoryLayout) or (not d.transA and (m,k) in d.leftTerm.memoryLayout)
-    assert (d.transB and (n,k) in d.rightTerm.memoryLayout) or (not d.transB and (k,n) in d.rightTerm.memoryLayout)
+    assert d.isACsc or (d.transA and (k,m) in d.leftTerm.memoryLayout) or (not d.transA and (m,k) in d.leftTerm.memoryLayout)
+    assert d.isBCsc or (d.transB and (n,k) in d.rightTerm.memoryLayout) or (not d.transB and (k,n) in d.rightTerm.memoryLayout)
     assert (m,n) in d.result.memoryLayout
 
     sppA = None
@@ -127,9 +130,10 @@ class GemmGen(object):
       # count the flops by splitting into outer products (i.e. partition by k)
       # for each outer product, we need to compute all-by-all nonzero entries for m and n
       # in essence: flops = 2 * sum(1 for ae in sppA for be in sppB if ae[1] == be[0]); then simplify this calculation
+      # (a column layout lists the entries of B in other rows than those of k as well)
 
-      mcount = np.bincount([kk for _,kk in sppA], minlength=k.size())
-      ncount = np.bincount([kk for kk,_ in sppB], minlength=k.size())
+      mcount = np.bincount(np.array([kk for _,kk in sppA], dtype=int), minlength=k.size())
+      ncount = np.bincount(np.array([kk for kk,_ in sppB if 0 <= kk < k.size()], dtype=int), minlength=k.size())
       flops = 2 * int(np.dot(ncount, mcount))
     elif d.isACsc:
       flops = 2 * n.size() * len(sppA)
@@ -243,7 +247,7 @@ class GemmGen(object):
       offset_a = self._offset(term=d.leftTerm, offset2=(m.start, k.start), transpose=d.transA)
       offset_b = self._offset(term=d.rightTerm, offset2=(k.start, n.start), transpose=d.transB)
       offset_c = self._offset(term=d.result, offset2=(m.start, n.start), transpose=False)
-      args = [TinytcScalarKernelArgument('alpha', str(gemm['alpha'])),
+      args = [TinytcScalarKernelArgument('alpha', d.result.datatype, str(gemm['alpha'])),
               call_arg('A', d.leftTerm, False, offset_a),
               call_arg('B', d.rightTerm, False, offset_b),
               call_arg('C', d.result, True, offset_c)]
@@ -273,19 +277,34 @@ class GemmGen(object):
         'datatypeC': d.result.datatype,
       }
 
+      # A routine finds the values of a sparse operand by counting them, column by
+      # column, from the first one of the window on -- but for an A whose values
+      # it has built in, of which it reads nothing.
       valuesA = None
       baked = self._bakedA(d, m, k, sppA)
       if baked is not None:
         sppA, valuesA = baked
+        pointerA = d.leftTerm.name
+      elif sppA is not None:
+        firstA, sppA = d.leftTerm.memoryLayout.countedEntries(m, k)
+        pointerA = self._at(d.leftTerm, firstA)
+      else:
+        pointerA = self._pointer(d.leftTerm, (m.start, k.start), d.transA)
+      if sppB is not None:
+        firstB, sppB = d.rightTerm.memoryLayout.countedEntries(k, n)
+        pointerB = self._at(d.rightTerm, firstB)
+      else:
+        pointerB = self._pointer(d.rightTerm, (k.start, n.start), d.transB)
+      pointerC = self._pointer(d.result, (m.start, n.start), False)
 
       routineName = self.describe(gemm, sppA, sppB, valuesA).routineName()
 
       if self._mode == 'pspamm':
         cpp( '{}({}, {}, {}, {}, {}, {});'.format(
           routineName,
-          self._pointer(d.leftTerm, (m.start, k.start), d.transA),
-          self._pointer(d.rightTerm, (k.start, n.start), d.transB),
-          self._pointer(d.result, (m.start, n.start), False),
+          pointerA,
+          pointerB,
+          pointerC,
           str(d.alpha),
           str(d.beta),
           d.prefetchName if d.prefetchName is not None else 'nullptr'
@@ -293,17 +312,17 @@ class GemmGen(object):
       elif gemm['prefetch'] != 'nopf' or self._gemm_cfg.is_internal():
         cpp( '{}({}, {}, {}, nullptr, {}, nullptr);'.format(
           routineName,
-          self._pointer(d.leftTerm, (m.start, k.start), d.transA),
-          self._pointer(d.rightTerm, (k.start, n.start), d.transB),
-          self._pointer(d.result, (m.start, n.start), False),
+          pointerA,
+          pointerB,
+          pointerC,
           d.prefetchName if d.prefetchName is not None else 'nullptr'
         ))
       else:
         cpp( '{}({}, {}, {});'.format(
           routineName,
-          self._pointer(d.leftTerm, (m.start, k.start), d.transA),
-          self._pointer(d.rightTerm, (k.start, n.start), d.transB),
-          self._pointer(d.result, (m.start, n.start), False)
+          pointerA,
+          pointerB,
+          pointerC
         ))
 
       if self._gemm_cfg.is_internal():
@@ -403,6 +422,41 @@ def pspammCapabilities(cmd):
     return {}
   return capabilities if isinstance(capabilities, dict) else {}
 
+def pspammArch(host, rows, datatype, masked=()):
+  """How PSpaMM calls the architecture `host` for a product with `rows` rows of
+  `datatype`, or None where it cannot do one.
+
+  Without masks, PSpaMM only takes whole vectors of rows. The rows fill those of
+  the host, unless the build aligns to less: with two fused simulations in
+  double precision, say, whose rows are the simulations. AVX2 and LASX have
+  vectors of half the width as well, and the widest ones that fit are taken.
+
+  `masked` lists the architectures (hsw for AVX2) on which the routine of this
+  product takes any number of rows all the same, see `PSpaMM.masked`.
+  """
+  size = rows * datatype.size()
+  if host in ['hsw', 'naples', 'rome', 'milan', 'avx2-256']:
+    # names are Zen1, Zen2, Zen3, respectively
+    # no explicit support for these archs yet, but they have the same instruction sets (AVX2+FMA3) that HSW also needs
+    return 'hsw' if 'hsw' in masked or size % 32 == 0 else 'hsw128' if size % 16 == 0 else None
+  if host == 'avx2-128':
+    return 'hsw128' if 'hsw' in masked or size % 16 == 0 else None
+  if host == 'lasx':
+    return 'lasx' if size % 32 == 0 else 'lsx' if size % 16 == 0 else None
+  if host == 'lsx':
+    return 'lsx' if size % 16 == 0 else None
+  if host in ['thunderx2t99', 'neon'] or host.startswith('apple-m'):
+    return 'arm' if size % 16 == 0 else None
+  if host == 'a64fx':
+    return 'arm_sve512'
+  if host.startswith('sve'):
+    return f'arm_{host}' # TODO(David): rename to sveLEN only
+  if host in ['bergamo', 'turin']:
+    return 'skx'
+  if host.startswith('avx10'):
+    return 'knl' + host[6:]
+  return host
+
 class ExecuteGemmGen(RoutineGenerator):
   def __init__(self, arch, gemmDescr, sppA, sppARows, sppB, sppBRows, gemm_cfg, valuesA=None):
     """valuesA, by the entries of sppA, are the values of a sparse A for the
@@ -418,6 +472,8 @@ class ExecuteGemmGen(RoutineGenerator):
     self._mode = gemm_cfg.operation_name
     self._cmd = gemm_cfg.cmd
     self._blockSize = gemm_cfg.blockSize(gemmDescr['M'], gemmDescr['N'], gemmDescr['K']) if hasattr(gemm_cfg, 'blockSize') else dict()
+    self._masked = gemm_cfg.masked(valuesA is not None, sppB is not None, gemmDescr['datatypeC']) if hasattr(gemm_cfg, 'masked') else ()
+    self._tiled = gemm_cfg.tiled(valuesA is not None, sppB is not None) if hasattr(gemm_cfg, 'tiled') else False
 
   def __eq__(self, other):
     return self._arch == other._arch and \
@@ -478,23 +534,8 @@ Stderr: {result.stderr}""")
         Datatype.F64: 'D'
       }[self._gemmDescr['datatypeC']]
 
-      pspamm_arch = cpu_arch
-      if cpu_arch == 'a64fx':
-        pspamm_arch = 'arm_sve512'
-      elif cpu_arch in ['thunderx2t99', 'neon'] or cpu_arch.startswith('apple-m'):
-        pspamm_arch = 'arm'
-      elif cpu_arch.startswith('sve'):
-        pspamm_arch = f'arm_{cpu_arch}' # TODO(David): rename to sveLEN only
-      elif cpu_arch in ['naples', 'rome', 'milan']:
-        # names are Zen1, Zen2, Zen3, respectively
-        # no explicit support for these archs yet, but they have the same instruction sets (AVX2+FMA3) that HSW also needs
-        pspamm_arch = 'hsw'
-      elif cpu_arch in ['bergamo', 'turin']:
-        pspamm_arch = 'skx'
-      elif cpu_arch.startswith('avx2'):
-        pspamm_arch = 'hsw' + cpu_arch[5:]
-      elif cpu_arch.startswith('avx10'):
-        pspamm_arch = 'knl' + cpu_arch[6:]
+      pspamm_arch = pspammArch(cpu_arch, self._gemmDescr['M'], self._gemmDescr['datatypeC'], self._masked)
+      assert pspamm_arch is not None, 'PSpaMM.supported tells which products it can do'
       argList = [
         self._cmd,
         self._gemmDescr['M'],
@@ -590,8 +631,13 @@ Stderr: {result.stderr}""")
         if self._spp is not None:
           os.remove(self._temp.name)
 
-    with SparsityWrapper((self._gemmDescr['M'], self._gemmDescr['K']), self._sppA, self._valuesA) as afile:
-      with SparsityWrapper((self._sppBRows if self._mode=='pspamm' else self._gemmDescr['K'], self._gemmDescr['N']), self._sppB) as bfile:
+    def rows(least, spp):
+      # a pattern may have entries below the rows of the GEMM: values between
+      # those that the routine reads
+      return max([least] + [row + 1 for row, _ in spp or []])
+
+    with SparsityWrapper((rows(self._gemmDescr['M'], self._sppA), self._gemmDescr['K']), self._sppA, self._valuesA) as afile:
+      with SparsityWrapper((rows(self._sppBRows if self._mode=='pspamm' else self._gemmDescr['K'], self._sppB), self._gemmDescr['N']), self._sppB) as bfile:
         if self._mode == 'libxsmm':
           assert afile is None or bfile is None
           if afile is not None:
@@ -605,6 +651,8 @@ Stderr: {result.stderr}""")
             argList.extend(['--amtx_filename', afile])
             if self._valuesA is not None:
               argList.append('--abake')
+              if self._tiled:
+                argList.extend(['--aformat', 'blocked'])
           if bfile is not None:
             # actually bmtx_filename
             # take mtx_filename (alias) instead for backwards compatibility
@@ -783,23 +831,18 @@ def tinytcGemmGen(arch, gd):
   T = lambda x: Transpose.t if x else Transpose.n
   tA = T(gd['transA'])
   tB = T(gd['transB'])
-  alphaV = gd['alpha']
-  betaV = gd['beta']
 
-  scalar_ty_a = toTinyTCType(ocA.datatype)
-  scalar_ty_b = toTinyTCType(ocB.datatype)
-  scalar_ty_c = toTinyTCType(ocC.datatype)
-  alpha = bb.add(ConstantInst(toTinyTCImmediate(scalar_ty_c, alphaV))) if isinstance(alphaV, (int, float)) else LocalValue(scalar_ty_c, 'alpha')
-  Abatch = LocalValue(scalar_ty_a, 'Abatch')
-  Bbatch = LocalValue(scalar_ty_b, 'Bbatch')
-  Cbatch = LocalValue(scalar_ty_c, 'Cbatch')
+  alpha = LocalValue(scalar_type(opC), 'alpha')
+  Abatch = LocalValue(data_type(opA), 'Abatch')
+  Bbatch = LocalValue(data_type(opB), 'Bbatch')
+  Cbatch = LocalValue(data_type(opC), 'Cbatch')
   kernel = Function('gemm', [alpha, Abatch, Bbatch, Cbatch], None)
   bb = RegionBuilder()
   gid = bb.add(GroupIdInst())
   A = bb.add(load_inst(opA, Abatch, gid))
   B = bb.add(load_inst(opB, Bbatch, gid))
   C = bb.add(load_inst(opC, Cbatch, gid))
-  beta = bb.add(ConstantInst(toTinyTCImmediate(scalar_ty_c, betaV))) if isinstance(betaV, (int, float)) else LocalValue(scalar_ty_c, 'beta')
+  beta = bb.add(ConstantInst(toTinyTCImmediate(opC.datatype, gd['beta'])))
   bb.add(GemmInst(tA, tB, alpha, A, B, beta, C))
   kernel.body = bb.get_product()
   AssignIdentifiers().visit(kernel)

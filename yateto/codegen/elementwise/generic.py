@@ -83,7 +83,7 @@ class Generic(object):
           s.args = args
 
         def __call__(s):
-          opstr = d.optype.callstr(*d.fillTerms(s.args))
+          opstr = d.optype.callstrAs(d.datatype, *d.fillTerms(s.args))
           resultstr = f'{d.result.name}[{d.result.memoryLayout.addressString(d.result.indices)}]'
           cpp(assigner(resultstr, opstr))
           return flops
@@ -135,7 +135,7 @@ class Generic(object):
         else:
           args.append(term.datatype.literal(0))
       resultstr = f'{d.result.name}[{d.result.memoryLayout.address(entry)}]'
-      cpp(assigner(resultstr, d.optype.callstr(*d.fillTerms(args))))
+      cpp(assigner(resultstr, d.optype.callstrAs(d.datatype, *d.fillTerms(args))))
       total += flops
 
     return total

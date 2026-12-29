@@ -71,6 +71,10 @@ def add(g):
   _(C['ij'] <= yf.maximum(A['ij'], alpha))
   _(C['ij'] <= yf.where(yf.greater(A['ij'], beta), A['ij'], B['ij']))
 
+  # a member of a family of scalars in an expression
+  weight = [Scalar(f'weight({i})') for i in range(3)]
+  _(C['ij'] <= -(weight[2] * A['ij']) + (weight[0] * weight[1]) * B['ij'])
+
   # 13: one scalar as a factor and as an operand in one kernel
   _([
     C['ij'] <= gamma * A['ij'],

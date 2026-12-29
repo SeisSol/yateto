@@ -16,6 +16,8 @@ The layout drives:
 """
 from __future__ import annotations
 
+import itertools
+
 import pytest
 
 from yateto.ast.indices import BoundingBox, Indices, Range
@@ -128,6 +130,20 @@ class TestAlignment:
         assert ml.bbox()[0].size() == 8  # 5 -> aligned up to 8
         assert ml.alignedStride() is True
 
+    def test_rows_that_start_between_two_vectors(self, arch):
+        # Rows 1 to 12 are three vectors long and lie one after the other,
+        # but row 4 is the fourth one stored: a loop that starts at a
+        # multiple of the vector length does not start on an aligned address.
+        rows = lambda start, stop: DenseMemoryLayout((16, 3), boundingBox=BoundingBox([Range(start, stop), Range(0, 3)]))
+        assert rows(1, 13).alignedStride() is False
+        assert rows(4, 12).alignedStride() is True
+
+    def test_windows_that_start_between_two_vectors(self, arch):
+        ml = DenseMemoryLayout((16, 3))
+        assert ml.subslice(0, 1, 9).alignedStride() is False
+        assert ml.subslice(0, 4, 12).alignedStride() is True
+        assert ml.subslice(1, 1, 2).alignedStride() is True
+
     def test_may_vectorize_when_dim_is_aligned(self, arch):
         ml = DenseMemoryLayout((8, 3))  # 8 is a multiple of 4
         assert ml.mayVectorizeDim(0) is True
@@ -162,6 +178,42 @@ class TestFusion:
         assert ml.mayFuse([0, 2]) is False
 
 
+class TestDefuse:
+    """A GEMM runs over several indices as over one. The ranges of these say
+    which box of its result it writes; the rest is cleared before."""
+
+    @staticmethod
+    def window():
+        from yateto.memory import MemoryLayoutView
+
+        # rows 4 to 9 of ten, each of two entries
+        return MemoryLayoutView(DenseMemoryLayout((2, 10, 3)), 1, 4, 10)
+
+    def test_a_view_counts_from_the_start_of_its_window(self):
+        ranges = self.window().defuse(Range(0, 12), Indices('slq', (2, 6, 3)), {'s', 'l'})
+        assert ranges == {'s': Range(0, 2), 'l': Range(0, 6)}
+
+    # six entries are three rows of two, not a row of six
+    @pytest.mark.parametrize('rows', [1, 3, 4, 5])
+    def test_a_range_may_end_before_the_window(self, rows):
+        ranges = self.window().defuse(Range(0, 2 * rows), Indices('slq', (2, 6, 3)), {'s', 'l'})
+        assert ranges == {'s': Range(0, 2), 'l': Range(0, rows)}
+
+    def test_a_view_of_a_view(self):
+        from yateto.memory import MemoryLayoutView
+
+        inner = MemoryLayoutView(self.window(), 1, 2, 5)
+        ranges = inner.defuse(Range(0, 4), Indices('slq', (2, 3, 3)), {'s', 'l'})
+        assert ranges == {'s': Range(0, 2), 'l': Range(0, 2)}
+
+    def test_a_view_of_another_index_passes_it_on(self):
+        from yateto.memory import MemoryLayoutView
+
+        view = MemoryLayoutView(DenseMemoryLayout((2, 10, 3)), 2, 1, 3)
+        ranges = view.defuse(Range(0, 20), Indices('slq', (2, 10, 2)), {'s', 'l'})
+        assert ranges == {'s': Range(0, 2), 'l': Range(0, 10)}
+
+
 # ---------------------------------------------------------------------------
 # Permutation
 # ---------------------------------------------------------------------------
@@ -177,6 +229,18 @@ class TestPermutation:
         assert pm.bbox()[0] == Range(0, 5)
         assert pm.bbox()[1] == Range(1, 3)
         assert pm.bbox()[2] == Range(0, 4)
+
+    @pytest.mark.parametrize("axis", range(3))
+    @pytest.mark.parametrize("permutation", list(itertools.permutations(range(3))))
+    def test_a_window_goes_with_its_axis(self, axis, permutation):
+        """A cyclic permutation is not its own inverse: the window has to be
+        looked up in it, or it ends up on another axis."""
+        base = DenseMemoryLayout((4, 5, 6))
+        window = base.subslice(axis, 1, 3).permuted(permutation)
+        expected = base.permuted(permutation).subslice(permutation.index(axis), 1, 3)
+        assert window.shape() == expected.shape()
+        for entry in np.ndindex(*expected.shape()):
+            assert window.address(entry) == expected.address(entry)
 
 
 # ---------------------------------------------------------------------------
@@ -311,6 +375,15 @@ class TestAddressesIn:
         # column 1 of columns 1..3 is column 2 of the tensor
         assert inner.addressesIn() == [6, 7, 8]
 
+    def test_a_view_of_a_view_is_the_window_it_shows(self):
+        from yateto.memory import MemoryLayoutView
+
+        tensor = DenseMemoryLayout((3, 4))
+        inner = MemoryLayoutView(MemoryLayoutView(tensor, 1, 1, 4), 1, 1, 2)
+        assert inner.relranges() == ([0, 2], [3, 3])
+        assert inner == MemoryLayoutView(tensor, 1, 2, 3)
+        assert not inner == MemoryLayoutView(tensor, 1, 1, 2)
+
     def test_a_sparse_base_names_its_non_zeros(self):
         from yateto.memory import CSCMemoryLayout, MemoryLayoutView
 
@@ -319,6 +392,23 @@ class TestAddressesIn:
         base = CSCMemoryLayout.fromSpp(aspp_general(pattern))
         view = MemoryLayoutView(base, 1, 1, 3)
         assert view.addressesIn() == sorted([base.address((2, 1)), base.address((1, 2))])
+
+
+class TestSparseCompatibility:
+    def test_a_pattern_may_start_after_the_layout(self):
+        from yateto.memory import CSCMemoryLayout
+
+        pattern = np.zeros((4, 4), dtype=bool)
+        pattern[0, 0] = pattern[2, 1] = pattern[3, 2] = True
+        layout = CSCMemoryLayout.fromSpp(aspp_general(pattern))
+
+        held = pattern.copy()
+        held[0, 0] = False
+        assert layout.isCompatible(aspp_general(held))
+
+        other = held.copy()
+        other[2, 2] = True
+        assert not layout.isCompatible(aspp_general(other))
 
 
 class TestNotWrittenAddresses:
@@ -340,6 +430,11 @@ class TestNotWrittenAddresses:
         assert view.notWrittenAddresses(BoundingBox([Range(0, 19), Range(0, 2)])) == []
         assert sorted(view.notWrittenAddresses(BoundingBox([Range(0, 17), Range(0, 2)]))) == \
             [base.address((18, 0)), base.address((19, 0)), base.address((18, 1)), base.address((19, 1))]
+
+    def test_what_is_not_stored_cannot_be_written(self):
+        layout = DenseMemoryLayout((4, 4))
+        with pytest.raises(AssertionError, match='choose that one first'):
+            layout.notWrittenAddresses(BoundingBox([Range(0, 8), Range(0, 4)]))
 
 
 class TestAlignmentArchIsCarriedByTheLayout:

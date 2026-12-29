@@ -143,30 +143,21 @@ class Node(ABC):
     return Elementwise(ops.Mul(), Node._scalarOperand(combined), term)
 
   def _accumulate(self, other, optype):
-    """Flatten chains of the same operation into one n-ary Accumulate."""
+    """Flatten chains of the same operation into one n-ary Accumulate.
+
+    Into a new node, never into an operand: an expression the caller keeps in a
+    variable may be an operand of several others, and extending it in place
+    would add the terms of every later sum to all of them."""
     matches = lambda node: isinstance(node, Accumulate) and node.optype == optype
-    if matches(self):
-      if matches(other):
-        self._children.extend(other._children)
-      else:
-        self._children.append(other)
-      return self
-    elif matches(other):
-      other._children.insert(0, self)
-      return other
-    return Accumulate(optype, self, other)
+    left = list(self._children) if matches(self) else [self]
+    right = list(other._children) if matches(other) else [other]
+    return Accumulate(optype, *left, *right)
 
   def _binOp(self, other, opType):
-    if isinstance(self, opType):
-      if isinstance(other, opType):
-        self._children.extend(other._children)
-      else:
-        self._children.append(other)
-      return self
-    elif isinstance(other, opType):
-      other._children.insert(0, self)
-      return other
-    return opType(self, other)
+    # a new node, never an operand extended in place (see _accumulate)
+    left = list(self._children) if isinstance(self, opType) else [self]
+    right = list(other._children) if isinstance(other, opType) else [other]
+    return opType(*left, *right)
 
   def __mul__(self, other):
     if not isinstance(other, Node):

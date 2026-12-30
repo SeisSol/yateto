@@ -119,6 +119,23 @@ class KernelGenerator(object):
       value = scalar.expression.ccode(self._arch, self._scalarName)
       cpp(f'{datatype.ctype()} const {scalar.name()} = {value};')
 
+  def _operandName(self, operand):
+    """What the generated code calls an operand."""
+    return operand.name
+
+  def _generateChoices(self, cpp, region, factory):
+    """Find the members of families that the kernel reads, up front: neither
+    the family nor the number changes while it runs."""
+    for member in signature.chosen(region):
+      if factory.choose(member):
+        family, number = member.chosenFrom
+        cpp('{ctype} const* const {name} = {family} + {distance} * static_cast<std::size_t>({number}[0]);'.format(
+          ctype=member.datatype.ctype(),
+          name=self._operandName(member),
+          family=self._operandName(family),
+          distance=family.memoryLayout.stridei(-1),
+          number=self._operandName(number)))
+
   def build(self, cfg, factory, routineCache, gemm_cfg):
     """The kernel as one region, stated over tensors.
 
@@ -380,6 +397,7 @@ class OptimizedKernelGenerator(KernelGenerator):
       prefetchTensors = signature.prefetch(region)
 
       self._generateScalarPrologue(fcpp, region)
+      self._generateChoices(fcpp, region, factory)
       hwFlops, tmp_memory = self.emit(fcpp, region, factory, self._routineCache,
                                       gemm_cfg, issuedFlops)
       factory.post_generate(self._routineCache)
@@ -540,7 +558,8 @@ class OptimizedKernelGenerator(KernelGenerator):
     users = collections.defaultdict(list)
     for action in cfg:
       for var in action.result.variables() | action.variables():
-        users[var].append(action.getGuard())
+        for source in var.sources():
+          users[source].append(action.getGuard())
       for var in action.guardVariables():
         users[var].append(Guard.always())
     guards = {var.tensor.nameWithNamespace(): guards for var, guards in users.items() if var.isGlobal()}
@@ -1332,6 +1351,9 @@ class UnitTestGenerator(KernelGenerator):
     # and so it does with a condition
     return self._tensorName(var)
 
+  def _operandName(self, operand):
+    return self._name(operand)
+
   @classmethod
   def _tensorName(cls, var):
     if var.isLocal():
@@ -1563,6 +1585,9 @@ class UnitTestGenerator(KernelGenerator):
     # that way. A condition is not one of them even where it carries values:
     # the test runs every case of it, and the kernel has to see each.
     guards = {str(var) for var in conditions}
+    # how many members there are to choose from, by the numbers that choose
+    members = {number.name: family.tensor.shape()[-1]
+               for family, number in (member.chosenFrom for member in signature.chosen(region))}
     pooled = lambda var: (var.tensor.is_compute_constant() and not var.writable
                           and str(var) not in guards)
     bindPool = any(not var.tensor.isPassedAsArgument() or pooled(var) for var in variables)
@@ -1604,7 +1629,7 @@ class UnitTestGenerator(KernelGenerator):
          bit = conditionBit.get(str(var))
          factory.tensor(var.tensor, self._tensorName(var),
                         caseVar=self.CASE_VAR if (bit is not None and cases > 1) else None,
-                        caseBit=bit)
+                        caseBit=bit, members=members.get(var.name))
          factory.temporary(self._name(var), var.memoryLayout.requiredReals(), var.datatype, iniZero=True)
          self._emitUnpack(cpp, var, self._tensorName(var), self._name(var),
                           self._viewName(var))
@@ -1748,6 +1773,7 @@ class UnitTestGenerator(KernelGenerator):
          cpp.emptyline()
 
        self._generateScalarPrologue(cpp, region)
+       self._generateChoices(cpp, region, factory)
        self.emit(cpp, region, factory, None, gemm_cfg)
 
        for var in variables:

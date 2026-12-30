@@ -90,6 +90,9 @@ class TensorDescription(object):
     self.addressing = addressing
     self.tensor = tensor
     self.immediate = immediate
+    #: The family and the number, where it names a member of a family that is
+    #: chosen while the kernel runs (`ChosenTensor`).
+    self._chosenFrom = None
     #: What it names a slice of, where it names one. Set before the flag
     #: below, because whether the kernel writes a slice is asked of what it
     #: slices.
@@ -112,6 +115,21 @@ class TensorDescription(object):
 
   def isView(self):
     return self._views is not None
+
+  @property
+  def chosenFrom(self):
+    """The descriptions of the family and of the number that picks one of its
+    members, where this is such a member; else None."""
+    return self.viewed()._chosenFrom
+
+  @chosenFrom.setter
+  def chosenFrom(self, sources):
+    self.viewed()._chosenFrom = sources
+
+  def sources(self):
+    """What the kernel is handed where it reads this: the operand itself, but
+    for a chosen member the family and the number."""
+    return [self] if self.chosenFrom is None else list(self.chosenFrom)
 
   def box(self):
     """The entries of what it slices that are in the slice."""
@@ -207,6 +225,7 @@ class IndexedTensorDescription(TensorDescription):
       self.name, self.indices, self.memoryLayout, self.eqspp,
       self.is_compute_constant, self.is_temporary, self.values, self.datatype,
       tensor.addressing, tensor, self.writable)
+    twin._chosenFrom = self._chosenFrom
     twin._views = self._views.inMemory() if self.isView() else None
     return twin
 
@@ -272,6 +291,7 @@ class IndexedTensorDescription(TensorDescription):
       source.name, self.indices, source.memoryLayout, self.eqspp,
       source.is_compute_constant, source.is_temporary, source.values,
       self.datatype, source.addressing, source.tensor, source.writable)
+    read._chosenFrom = source._chosenFrom
     # a slice stays one: which entries it covers, and of what, is asked of it
     read._views = source._views
     return read

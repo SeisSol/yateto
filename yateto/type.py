@@ -859,6 +859,15 @@ class Tensor(IdentifiedType):
     from .ast.node import IndexedTensor
     return IndexedTensor(self, indexNames)
 
+  def chosen(self, position):
+    """The member of this family that the number `position` picks while the kernel runs, see
+    `ChosenTensor`: `family.chosen(number)['ij']` where the family has the indices `ijk`."""
+    return ChosenTensor(self, position)
+
+  def sources(self):
+    """The tensors a kernel is handed where it reads this one."""
+    return [self]
+
   def shape(self):
     return self._shape
 
@@ -940,6 +949,68 @@ class Tensor(IdentifiedType):
 
   def __str__(self):
     return '{}: {}'.format(self._name, self._shape)
+
+class ChosenTensor(Tensor):
+  """The member of a family that a number picks while the kernel runs.
+
+  The last axis of the tensor `family` counts the members, and `position` is an
+  integer tensor without axes. Every element of a batch has a number of its own,
+  so the elements of one launch can read different members.
+
+  A statement takes the member for a tensor like any other. It has entries where
+  any of the members has one, and it has no values, also where the family has: no
+  one knows which until there is a number.
+
+  A kernel is handed the family and the number (`sources`). On the host it finds
+  the member before it does anything else. On the device that is up to the
+  exporter (`ExportGenerator`, `offset_from`); the generators for the device that
+  do without one know a single place for an operand and refuse this one.
+  """
+
+  def __init__(self, family, position):
+    for source in (family, position):
+      if source.temporary:
+        raise ValueError(f'{source.name()} is a temporary, and a member is chosen before the '
+                         f'kernel has computed anything.')
+    if family.rank() == 0:
+      raise ValueError(f'{family.name()} has no axis that could count its members.')
+    if position.rank() != 0 or position.datatype is None or not position.datatype.isInteger():
+      raise ValueError(f'A member of {family.name()} is chosen by an integer without axes, and '
+                       f'{position.name()} has the shape {position.shape()} and the data type '
+                       f'{position.datatype}.')
+    if position.isPassedByValue():
+      raise ValueError(f'{position.name()} is passed by value, which makes it the same for every '
+                       f'element. A member is chosen by a number that each element has in memory.')
+
+    names = [family.baseName(), *family.group(), position.baseName(), *position.group()]
+    super().__init__('_'.join(str(name) for name in names),
+                     family.shape()[:-1],
+                     spp=np.any(family.spp().as_ndarray(), axis=-1),
+                     namespace=family.namespace,
+                     datatype=family.datatype)
+    self.family = family
+    self.position = position
+
+  def _memberOf(self, layout):
+    """How a member lies in the family, which is stored member after member."""
+    if type(layout) is not DenseMemoryLayout or layout.bboxi(-1).start != 0 \
+       or layout.bboxi(-1).stop != layout.shape()[-1]:
+      raise NotImplementedError(f'{self.family.name()} is stored as {layout}, which does not have '
+                                f'every member in a place that its number says.')
+    return layout.withoutLastAxis()
+
+  # The layouts are asked of the family each time, as one may still set them there.
+  def memoryLayout(self):
+    return self._memberOf(self.family.memoryLayout())
+
+  def deviceLayout(self):
+    return self._memberOf(self.family.deviceLayout())
+
+  def layoutFor(self, device):
+    return self.deviceLayout() if device else self.memoryLayout()
+
+  def sources(self):
+    return [self.family, self.position]
 
 class ScalarExpression:
   """A computation over scalars, evaluated before any kernel call.

@@ -91,6 +91,22 @@ class KernelFactory(object):
   def generic_create(self, term, *args):
     raise NotImplementedError(f'{type(self).__name__} writes no {term.kind}.')
 
+  def choose(self, member):
+    """Whether the kernel is to point at the chosen member of a family before
+    anything else, so that the generators here read it like any operand.
+
+    A kernel for the device has no such place: its elements choose each on its
+    own, and the external kernels take the operands as they are for all of them.
+    """
+    family, number = member.chosenFrom
+    if self._target == 'gpu':
+      raise NotImplementedError(
+        f'A kernel for the device would read a member of {family.name} that each element chooses '
+        f'by {number.name}, which only an exporter can (TensorForge).')
+    if not family.tensor.isPassedAsArgument():
+      self.inMemory.setdefault(family.tensor.nameWithNamespace(), set()).add('choice of a member')
+    return True
+
   def temporary(self, bufname, size, datatype, iniZero=False, memory=list()):
     """`size` is an element count of `datatype` (bytes when datatype is None)."""
     assert(iniZero == False or len(memory) == 0)
@@ -713,12 +729,19 @@ class UnitTestFactory(KernelFactory):
       self._cpp(self._testFramework.assertLessThan('sqrt(error/refNorm)', epsMult*self._arch.epsilon))
 
   def tensor(self, node, resultName, maxValue = 512, scale = 1 / 512,
-             caseVar = None, caseBit = None):
+             caseVar = None, caseBit = None, members = None):
     ml = node.memoryLayout()
     size = ml.requiredReals()
 
     datatype = node.getDatatype(self._arch)
     span = self._valueSpan(datatype, maxValue)
+
+    if members is not None:
+      # A number that chooses one of so many members: no other value means
+      # anything. The next one chooses the next member.
+      self.temporary(resultName, size, datatype, memory=[datatype.literal(self._rand % members)])
+      self._rand += 1
+      return
 
     if caseVar is not None:
       # A condition the kernel is guarded by. Its value is what distinguishes
@@ -957,6 +980,11 @@ class ExportedStatement:
 
 
 class ExportFactory(KernelFactory):
+  def choose(self, member):
+    """Not here: every occurrence states the family and the number, and the
+    far side finds the member."""
+    return False
+
   def acceptsImmediate(self, method, term=None, arguments=()):
     """Always: the description states the values, so the far side decides.
 
@@ -1295,7 +1323,25 @@ class ExportFactory(KernelFactory):
     while isinstance(ml, MemoryLayoutView):
       offset = list(ml.relidx(offset))
       ml = ml.base
-    ml = ml.storage()
+    indices = list(tensorIndexed.indices)
+    box = self._logicalBox(tensorIndexed)
+    if tensorIndexed.chosenFrom is None:
+      return self._handleTensor(self._tensor(tensorIndexed), indices, box, offset, sliced)
+
+    # A member of a family: the family, with an axis more that the operation
+    # does not run over. The axis is as long as one entry and starts at the
+    # number of the element.
+    family, number = tensorIndexed.chosenFrom
+    start, stop = box if box is not None else ([0] * len(offset), self._ints(tensorIndexed.memoryLayout.shape()))
+    numbers = self._handleTensor(self._tensor(number), [])
+    return self._handleTensor(self._tensor(family), indices + [number.name],
+                              [start + [0], stop + [1]], offset + [0], True,
+                              [None] * len(offset) + [numbers['name']])
+
+  def _tensor(self, desc):
+    """What there is to say about the tensor behind an operand, whichever part
+    of it is read."""
+    ml = self._storageOf(desc.memoryLayout)
 
     if isinstance(ml, DenseMemoryLayout):
       shape = list(ml.shape())
@@ -1325,18 +1371,18 @@ class ExportFactory(KernelFactory):
       }
     else:
       raise NotImplementedError(
-        f'{tensorIndexed.name} has a {ml.__class__.__name__}, which the '
+        f'{desc.name} has a {ml.__class__.__name__}, which the '
         f'description has no storage kind for.')
 
-    values = self._values(tensorIndexed.values)
+    values = self._values(desc.values)
 
     tensor = {
-      'name': tensorIndexed.name,
-      'addressing': self._handleAddressing(tensorIndexed),
-      'binding': self._binding(tensorIndexed),
-      'residence': self._residence(tensorIndexed),
+      'name': desc.name,
+      'addressing': self._handleAddressing(desc),
+      'binding': self._binding(desc),
+      'residence': self._residence(desc),
       #'eqspp': spp,
-      'datatype': str(tensorIndexed.datatype),
+      'datatype': str(desc.datatype),
       'storage': storage,
       'values': values,
       # What the layout guarantees about the address of a column, in bytes.
@@ -1347,14 +1393,12 @@ class ExportFactory(KernelFactory):
       # made the field differ between two occurrences of one tensor.
       'alignment': self._alignment(ml),
       'flags': {
-        'temporary': tensorIndexed.is_temporary,
-        'constant': tensorIndexed.is_compute_constant
+        'temporary': desc.is_temporary,
+        'constant': desc.is_compute_constant
       }
     }
-    tensor.update(self._attributes(tensorIndexed.attrs))
-
-    return self._handleTensor(tensor, tensorIndexed.indices,
-                              self._logicalBox(tensorIndexed), offset, sliced)
+    tensor.update(self._attributes(desc.attrs))
+    return tensor
 
   @staticmethod
   def _attributes(attrs):
@@ -1757,8 +1801,10 @@ class ExportFactory(KernelFactory):
       'type': 'reduction',
       'result': dest,
       'args': args,
-      # how far the operand's indices go, in the order of its `indices`
-      'extents': [int(indices.indexSize(index)) for index in indices],
+      # how far the operand's indices go, in the order of its `indices`; the
+      # one that counts the members of a family stands for the chosen one
+      'extents': [int(indices.indexSize(index)) if index in indices else 1
+                  for index in args[0]['indices']],
       'condition': self._handleCondition(condition),
       'linear': {
         'alpha': self._scalarTensor(scalar),

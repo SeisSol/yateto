@@ -2,9 +2,9 @@ import collections
 from .. import aspp
 from .. import ops
 from ..ast.visitor import Visitor
-from ..type import Tensor, DerivedScalar
+from ..type import ChosenTensor, Tensor, DerivedScalar
 from .graph import *
-from ..description import IndexedTensorDescription
+from ..description import IndexedTensorDescription, TensorDescription
 from ..ir.core import Region
 from .transformer import liveness
 from ..memory import DenseMemoryLayout
@@ -30,6 +30,12 @@ class AST2ControlFlow(Visitor):
 
   def cfg(self):
     """The statements the kernel is made of, as a region."""
+    for action in self._cfg:
+      for operand in action.operands:
+        written = [source.name for source in operand.sources() if source.name in self._writable]
+        if operand.chosenFrom is not None and written:
+          raise ValueError(f'The kernel writes {written[0]}, and {operand.name} is chosen with it '
+                           f'before the kernel has computed anything.')
     return Region(list(self._cfg))
 
   def lastGuard(self):
@@ -166,11 +172,26 @@ class AST2ControlFlow(Visitor):
     name = self._variableName(node)
     self._bindName(name, node.tensor, node.datatype)
     constant = node.tensor.is_compute_constant()
-    return IndexedTensorDescription(
+    operand = IndexedTensorDescription(
       name, node.indices, self._ml(node), node.eqspp(), constant,
       node.tensor.temporary, node.tensor.values() if constant else None,
       node.datatype, node.tensor.addressing, node.tensor,
       name in self._writable)
+    if isinstance(node.tensor, ChosenTensor):
+      operand.chosenFrom = (self._source(node.tensor.family, node.datatype, node.onDevice),
+                            self._source(node.tensor.position, node.tensor.position.datatype,
+                                         node.onDevice))
+    return operand
+
+  def _source(self, tensor, datatype, onDevice):
+    """The whole of a tensor that the kernel is handed to choose an operand."""
+    name = tensor.name()
+    self._bindName(name, tensor, datatype)
+    layout = DenseMemoryLayout(tensor.shape()) if self._simpleMemoryLayout else tensor.layoutFor(onDevice)
+    constant = tensor.is_compute_constant()
+    return TensorDescription(name, layout, tensor.spp(), constant,
+                             values=tensor.values() if constant else None, datatype=datatype,
+                             addressing=tensor.addressing, tensor=tensor)
 
   @staticmethod
   def _variableName(node):

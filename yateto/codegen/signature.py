@@ -30,7 +30,8 @@ def operands(region):
     if isinstance(op, ir.TensorOp):
       reached, written = op.touched()
       for term in reached + written:
-        found.setdefault(term.name, term)
+        for source in term.sources():
+          found.setdefault(source.name, source)
     elif isinstance(op, ir.If):
       for value in op.condition.variables():
         found.setdefault(str(value), value)
@@ -53,6 +54,14 @@ def _whole(operand):
                            operand.is_compute_constant, operand.is_temporary,
                            operand.values, operand.datatype, operand.addressing,
                            operand.tensor, operand.writable)
+
+
+def chosen(region):
+  """The members of families that the kernel chooses while it runs, in a stable
+  order."""
+  found = {term.name: term for op in region.walk() if isinstance(op, ir.TensorOp)
+           for term in op.touched()[0] if term.chosenFrom is not None}
+  return [term for _, term in sorted(found.items())]
 
 
 def globals(region):

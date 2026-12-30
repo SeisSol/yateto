@@ -333,6 +333,14 @@ class TestTensorAttributes:
         # Whoever allocates the memory sees to it: the tensor is no larger.
         assert trace.memoryLayout().requiredReals() == 90
 
+    @pytest.mark.parametrize("size, singles, doubles",
+                             [(None, 90, 90), (16, 92, 90), (32, 96, 92), (64, 96, 96), (128, 96, 96)])
+    def test_the_room_of_a_tensor_ends_with_its_last_block(self, size, singles, doubles):
+        attrs = TensorAttributes(None if size is None else {"padded": size})
+        assert attrs.room(90, Datatype.F32) == singles
+        assert attrs.room(90, Datatype.F64) == doubles
+        assert attrs.room(0, Datatype.F64) == 0
+
     @pytest.mark.parametrize("size", [0, 24, "32", True])
     def test_a_block_has_one_of_the_sizes_there_are(self, size):
         with pytest.raises(ValueError, match="'padded' takes 16, 32, 64, 128, not"):

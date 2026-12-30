@@ -1671,6 +1671,14 @@ class UnitTestGenerator(KernelGenerator):
            # Room in front of the data for the offset the tensor states, and a
            # pointer per slot of the table where it reads one of several.
            offset, slots = self._offsetOf(var), self._slotsOf(var)
+           if var.tensor.attributes().room(offset, var.datatype) != offset:
+             # The memory a device hands out begins with a block, so the data
+             # behind the offset would not, which the tensor claims.
+             raise NotImplementedError(
+               f'The device test of {kernelClass} would hand it {var.tensor.name()} at an address '
+               f'that is no multiple of {var.tensor.attributes().padded} bytes, as the tensor claims '
+               f'(padded): its data lies {offset} entries behind the pointer. Generate without '
+               f'unit tests for now.')
            data_malloc(self._devTensorName(var),
                        f'sizeof({self._tensorName(var)})' + (f' + {offset} * sizeof({ctype})' if offset else ''),
                        f'{ctype}*', self.STREAM)
@@ -1747,7 +1755,8 @@ class UnitTestGenerator(KernelGenerator):
            element = self._element(var)
            if element is None:
              continue
-           for parameter, value in (('stride', var.memoryLayout.requiredReals()), ('slot', 0)):
+           room = var.tensor.attributes().room(var.memoryLayout.requiredReals(), var.datatype)
+           for parameter, value in (('stride', room), ('slot', 0)):
              if element.isRuntime(parameter):
                cpp('{}.{}{} = {};'.format(self.KERNEL_VAR,
                                           BatchedOperationsAux.parameterName(parameter, var.tensor.baseNameWithNamespace()),

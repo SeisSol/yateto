@@ -642,6 +642,14 @@ class TensorAttributes:
     that belong to it as a whole. None, if there is no claim."""
     return self._attrs.get(self.PADDED)
 
+  def room(self, entries, datatype):
+    """How many entries of `datatype` belong to a tensor that stores `entries`:
+    these, and up to the end of the last block, where that is claimed."""
+    if self.padded is None:
+      return entries
+    block = max(1, self.padded // datatype.size())
+    return -(-entries // block) * block
+
   def as_dict(self):
     """The attributes as the external code generators get them.
 

@@ -731,10 +731,13 @@ class UnitTestFactory(KernelFactory):
   def tensor(self, node, resultName, maxValue = 512, scale = 1 / 512,
              caseVar = None, caseBit = None, members = None):
     ml = node.memoryLayout()
-    size = ml.requiredReals()
+    stored = ml.requiredReals()
 
     datatype = node.getDatatype(self._arch)
     span = self._valueSpan(datatype, maxValue)
+    # What a tensor claims behind its data (`padded`) has to be there, as the
+    # kernel may write over it.
+    size = node.attributes().room(stored, datatype)
 
     if members is not None:
       # A number that chooses one of so many members: no other value means
@@ -761,7 +764,7 @@ class UnitTestFactory(KernelFactory):
 
     values = node.values()
     spp = node.spp()
-    isDense = spp.count_nonzero() == size
+    isDense = spp.count_nonzero() == stored
     if values is not None:
       # The numbers a tensor carries are the same in every kernel that reads
       # it, so a generator is free to take them from the description instead

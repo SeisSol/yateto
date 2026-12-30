@@ -106,6 +106,19 @@ class TestConditions:
         assert len(bits) == count
         assert all(2 ** (bit + 1) <= cases for bit in bits)
 
+    def test_the_bits_of_a_number_are_set_one_by_one(self, tmp_path):
+        g = Generator(useArchitectureIdentifiedBy('dhsw'))
+        A, number = Tensor('A', (4, 4)), Tensor('number', (), datatype=Datatype.I64)
+        g.add('copies', [yf.assignIf(yf.bit(number[''], position), Tensor(f'B({i})', (4, 4))['ij'], A['ij'])
+                         for i, position in enumerate((0, 7, 40))])
+        g.generate(str(tmp_path), gemm_cfg=GeneratorCollection([]))
+        source = (tmp_path / DOCTEST).read_text()
+        assert '_case < 8; ++_case' in source
+        set_ = re.findall(r'static_cast<(\w+)>\(\(_case >> (\d+)\) & 1\) << (\d+)', source)
+        assert [(datatype, int(position)) for datatype, _, position in set_] == [
+            ('int64_t', 0), ('int64_t', 7), ('int64_t', 40)]
+        assert sorted(int(bit) for _, bit, _ in set_) == [0, 1, 2]
+
 
 class TestFrameworks:
     def test_both_by_default(self, tmp_path):

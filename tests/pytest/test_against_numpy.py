@@ -585,3 +585,28 @@ def test_what_has_been_found_once(tmp_path, arch):
     compare(tmp_path, tensors, {name: of(statement, named) for name, (statement, _) in FOUND.items()},
             {name: {first(statement): of(expected, values)} for name, (statement, expected) in FOUND.items()},
             {name: '(see FOUND)' for name in FOUND})
+
+
+@architectures
+@pytest.mark.parametrize('datatype, positions', [(Datatype.I32, (0, 5, 31)), (Datatype.I64, (12, 40, 63))])
+def test_a_statement_under_a_bit_runs_where_it_is_set(tmp_path, arch, datatype, positions):
+    """One number says which statements of a kernel run, and other bits of it say nothing."""
+    tensors = Tensors(useArchitectureIdentifiedBy(arch), 0)
+    names, numbers = {**tensors.inputs, **tensors.outputs}, tensors.values
+    kernels, expected = {}, {}
+    for case in range(2 ** len(positions)):
+        runs = [bool(case >> i & 1) for i in range(len(positions))]
+        # (and one that no statement asks for)
+        value = sum(2 ** position for position, does in zip(positions, runs) if does) + 2 ** 20
+        number = Tensor(f'number{case}', (), datatype=datatype)
+        tensors.inputs[number.name()] = number
+        tensors.values[number.name()] = np.array(value - 2 ** 64 if value >= 2 ** 63 else value).astype(datatype.nptype())
+        holds = [yf.bit(number[''], position) for position in positions]
+        kernels[f'k{case}'] = [
+            yf.assignIf(holds[0], names['C']['ij'], names['A']['ik'] * names['B']['kj']),
+            yf.assignIf(holds[1], names['D']['ij'], names['D']['ij'] + names['C']['ij']),
+            yf.assignIf(holds[2], names['c']['i'], names['a']['i'])]
+        C = numbers['A'] @ numbers['B'] if runs[0] else numbers['C']
+        expected[f'k{case}'] = {'C': C, 'D': numbers['D'] + C if runs[1] else numbers['D'],
+                                'c': numbers['a'] if runs[2] else numbers['c']}
+    compare(tmp_path, tensors, kernels, expected, {name: '(a case of the bits)' for name in kernels})

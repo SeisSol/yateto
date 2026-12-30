@@ -8,7 +8,7 @@ from .common import forLoops, INDEX_PREFIX, TensorDescription, IndexedTensorDesc
 from . import copyscaleadd, log, fused_gemms, elementwise, reduction, gemm
 from .gemm.generic import Generic as GenericGemm
 from ..type import Datatype, AddressingMode, DerivedScalar, RUNTIME, Scalar, Tensor, elementAddressing
-from ..guard import Guard
+from ..guard import Bit, Guard
 from .. import ir
 from ..ops import Add, Mul
 
@@ -747,10 +747,15 @@ class UnitTestFactory(KernelFactory):
       # A condition the kernel is guarded by. Its value is what distinguishes
       # one run of the test from the next, so it comes from the case index
       # rather than from the filling pattern -- which would pick one
-      # assignment and never leave it.
+      # assignment and never leave it. (A number has several conditions, by its
+      # bits.)
+      value = f'(({caseVar} >> {caseBit}) & 1) != 0'
+      if isinstance(caseBit, dict):
+        value = ' | '.join(f'(static_cast<{datatype.ctype()}>(({caseVar} >> {bit}) & 1) << {position})'
+                           for position, bit in sorted(caseBit.items()))
       self.temporary(resultName, size, datatype)
       with self._cpp.For(f'int i = 0; i < {size}; ++i'):
-        self._cpp(f'{resultName}[i] = (({caseVar} >> {caseBit}) & 1) != 0;')
+        self._cpp(f'{resultName}[i] = {value};')
       self._rand += 1
       return
 
@@ -932,6 +937,14 @@ class ExportGenerator:
   #: because it knew no other. Such a kernel is sent as version 7 had it. One
   #: that states a binding is refused, by the name of the tensor.
   OLDEST_VERSION = 7
+
+  #: The version of a kernel with a condition that is a bit of a number: there,
+  #: a literal states `bit`, counted from the lowest one, and holds where that
+  #: bit of its tensor is set (an i32 or i64 without axes). An exporter that
+  #: ignores it takes the number for the condition, which holds wherever any bit
+  #: is set. No other kernel states this version, so an exporter that does not
+  #: speak it still gets those.
+  BITS_VERSION = 11
 
   #: Whether the kernels this exporter generates for the device read the
   #: tensors as the device holds them (`Tensor.deviceLayout`) rather than as
@@ -1159,7 +1172,16 @@ class ExportFactory(KernelFactory):
       'tensors': list(self.tensors.values()),
       'operations': self.operations,
     }
-    if self._spoken(self.generator) < ExportGenerator.INTERFACE_VERSION:
+    numbers = {literal['tensor']['name'] for operation in self.operations
+               for literal in operation['condition'] if 'bit' in literal}
+    if numbers:
+      if self._spoken(self.generator) < ExportGenerator.BITS_VERSION:
+        raise RuntimeError(
+          f'{self._speaks(self.generator)}, and would take a condition that is a bit of '
+          f'{", ".join(sorted(numbers))} to hold wherever the number is not zero. That takes '
+          f'version {ExportGenerator.BITS_VERSION}.')
+      description['version'] = ExportGenerator.BITS_VERSION
+    elif self._spoken(self.generator) < ExportGenerator.INTERFACE_VERSION:
       description = self._inVersionSeven(description)
     self.generator.add_kernel(description)
     self.generator.generate(self._cpp, routine_cache)
@@ -1762,15 +1784,17 @@ class ExportFactory(KernelFactory):
 
     `version` distinguishes successive values of the same condition tensor; two
     literals over the same tensor at different versions are different values.
+    `bit` is there only where the condition is a bit of the tensor.
     """
     guard = Guard.coerce(condition)
     if guard.isNever():
       return None
     return [{
-      'tensor': self._varTensor(var, ()),
+      'tensor': self._varTensor(Bit.variableOf(condition), ()),
       'version': version,
       'negated': not polarity,
-    } for var, version, polarity in guard.literals()]
+      **({'bit': condition.position} if isinstance(condition, Bit) else {}),
+    } for condition, version, polarity in guard.literals()]
 
   def create_Elementwise(self, term, result, arguments, condition, add, scalar, prefetchName, routineCache, gemm_cfg):
     dest = self._result(result, add, condition)

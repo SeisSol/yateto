@@ -1,6 +1,6 @@
 import collections
 
-from ..guard import Guard
+from ..guard import Bit, Guard
 
 
 class ConditionalCount(object):
@@ -41,8 +41,8 @@ class ConditionalCount(object):
       yield [guard.literals() for guard in sorted(guards, key=repr)], count
 
   def conditions(self):
-    """The conditions that matter, each a tensor's variable and the version of
-    its value."""
+    """The conditions that matter, each a tensor's variable, or a bit of it, and
+    the version of its value."""
     return [(var, version) for alternatives, _ in self._alternatives()
             for literals in alternatives for var, version, _ in literals]
 
@@ -71,19 +71,22 @@ class ConditionalCount(object):
 def conditionNames(counts):
   """What the caller of a kernel calls the conditions that its `counts` are by.
 
-  The name of the tensor that holds the condition. The kernel may write such a
-  tensor again between two statements that it guards, and the value it has then
-  is another condition, `<name>_2`. A condition that is an expression has no
-  name that the caller could know, and none here.
+  The name of the tensor that holds the condition, and `<name>_bit<number>` for
+  a bit of one. The kernel may write such a tensor again between two statements
+  that it guards, and the value it has then is another condition, `<name>_2`. A
+  condition that is an expression has no name that the caller could know, and
+  none here.
   """
   versions = collections.OrderedDict()
   for count in counts:
     for var, version in count.conditions():
-      if var.tensor is not None:
+      if Bit.variableOf(var).tensor is not None:
         versions.setdefault(var, set()).add(version)
   names = collections.OrderedDict()
   for var, known in versions.items():
-    name = '_'.join([var.tensor.baseName()] + [str(index) for index in var.tensor.group()])
+    tensor = Bit.variableOf(var).tensor
+    name = '_'.join([tensor.baseName()] + [str(index) for index in tensor.group()]
+                    + (['bit{}'.format(var.position)] if isinstance(var, Bit) else []))
     for position, version in enumerate(sorted(known)):
       names[var, version] = name if position == 0 else '{}_{}'.format(name, position + 1)
   return names

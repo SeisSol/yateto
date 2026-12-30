@@ -44,6 +44,8 @@ def pow(x, y): return node.Elementwise(ops.Pow(), x, y)
 def assign(lhs, rhs): return node.Assign(lhs, rhs)
 def assignIf(condition, lhs, rhs): return node.Assign(lhs, rhs, condition)
 
+def bit(number, position): return node.BitOf(number, position)
+
 # def where(condition, yes, no): return node.IfThenElse(condition, yes, no)
 def where(condition, yes, no): return node.Elementwise(ops.Ternary(), yes, no, condition)
 

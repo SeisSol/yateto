@@ -7,7 +7,7 @@ from functools import reduce
 from io import StringIO
 from ..memory import DenseMemoryLayout, PreparedImage
 from .. import aspp
-from ..guard import Guard
+from ..guard import Bit, Guard
 from .. import ir
 from .arrangement import Arrangement, layoutTag
 from .code import Block, Cpp
@@ -1483,8 +1483,9 @@ class UnitTestGenerator(KernelGenerator):
     return '({})'.format(gstr) if gstr else ''
 
   @staticmethod
-  def _conditionVariables(cfg):
-    """The values the kernel's guards read, in a stable order.
+  def _conditions(cfg):
+    """The conditions of the kernel's guards, variables or bits of them, in a
+    stable order.
 
     A condition may be written inside the kernel, in which case its later
     reads are a different value under the same variable; the variable is
@@ -1495,8 +1496,8 @@ class UnitTestGenerator(KernelGenerator):
       guard = action.getGuard()
       if guard.isAlways() or guard.isNever():
         continue
-      for var in guard.variables():
-        seen.setdefault(str(var), var)
+      for condition, _, _ in guard.literals():
+        seen.setdefault(str(condition), condition)
     return [seen[name] for name in sorted(seen)]
 
   @classmethod
@@ -1579,12 +1580,12 @@ class UnitTestGenerator(KernelGenerator):
     # Whether the kernel has an index list to be handed (`elementIndices`).
     indexed = device_test and any(self._element(var) is not None and self._element(var).isIndexed()
                                   for var in variables)
-    conditions = self._conditionVariables(cfg)
+    conditions = self._conditions(cfg)
     # A constant the kernel binds is read in the arrangement it was generated
     # against, which need not be the tensor's own, and only the pool holds it
     # that way. A condition is not one of them even where it carries values:
     # the test runs every case of it, and the kernel has to see each.
-    guards = {str(var) for var in conditions}
+    guards = {str(Bit.variableOf(condition)) for condition in conditions}
     # how many members there are to choose from, by the numbers that choose
     members = {number.name: family.tensor.shape()[-1]
                for family, number in (member.chosenFrom for member in signature.chosen(region))}
@@ -1617,6 +1618,11 @@ class UnitTestGenerator(KernelGenerator):
              if cases > 1 else contextlib.nullcontext()
       with loop:
        conditionBit = self._conditionBits(conditions)
+       # of a number, each of the bits that somebody asks for
+       for condition in conditions:
+         if isinstance(condition, Bit):
+           conditionBit.setdefault(str(condition.variable), {})[condition.position] = \
+             conditionBit[str(condition)]
        for i,scalar in enumerate(scalars):
          bit = conditionBit.get(scalar.name())
          value = (f'(({self.CASE_VAR} >> {bit}) & 1) != 0' if bit is not None and cases > 1

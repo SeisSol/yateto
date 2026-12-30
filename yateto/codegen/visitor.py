@@ -102,6 +102,10 @@ class KernelGenerator(object):
     """What the generated code calls a scalar that the caller sets."""
     return scalar.name()
 
+  def _conditionName(self, var):
+    """What the generated code calls a condition that a guard reads."""
+    return str(var)
+
   def _generateScalarPrologue(self, cpp, region):
     """Compute every scalar-only expression up front.
 
@@ -168,7 +172,7 @@ class KernelGenerator(object):
         cpp(f'{name} = reinterpret_cast<{datatypes[name].ctype()}*>'
             f'({self._bufferName(shares[name])});')
 
-    ir.CppEmitter(cpp, routineCache).emit(region)
+    ir.CppEmitter(cpp, routineCache, conditionName=self._conditionName).emit(region)
 
     # after the emission, as a backend that writes its statement itself says
     # what it issued when it does
@@ -1324,6 +1328,10 @@ class UnitTestGenerator(KernelGenerator):
     # the test holds every member of a family in a variable of its own
     return self._tensorNameS(scalar)
 
+  def _conditionName(self, var):
+    # and so it does with a condition
+    return self._tensorName(var)
+
   @classmethod
   def _tensorName(cls, var):
     if var.isLocal():
@@ -1475,6 +1483,16 @@ class UnitTestGenerator(KernelGenerator):
       return 1
     return min(2 ** len(conditions), cls.MAX_CASES)
 
+  @classmethod
+  def _conditionBits(cls, conditions):
+    """Which bit of the number of a case says whether a condition holds there.
+
+    With more conditions than the cases tell apart, several share a bit, so
+    that every one of them holds in some cases and does not in others.
+    """
+    bits = cls._conditionCases(conditions).bit_length() - 1
+    return {str(var): i % bits for i, var in enumerate(conditions)}
+
   @staticmethod
   def _heldAlike(tensor):
     """Whether the device holds `tensor`'s data at the addresses the host does.
@@ -1573,7 +1591,7 @@ class UnitTestGenerator(KernelGenerator):
       loop = cpp.For(f'int {self.CASE_VAR} = 0; {self.CASE_VAR} < {cases}; ++{self.CASE_VAR}') \
              if cases > 1 else contextlib.nullcontext()
       with loop:
-       conditionBit = {str(var): i for i, var in enumerate(conditions)}
+       conditionBit = self._conditionBits(conditions)
        for i,scalar in enumerate(scalars):
          bit = conditionBit.get(scalar.name())
          value = (f'(({self.CASE_VAR} >> {bit}) & 1) != 0' if bit is not None and cases > 1

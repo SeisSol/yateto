@@ -118,14 +118,15 @@ class Guard:
   def __bool__(self):
     raise TypeError('A Guard is not a bool; use isAlways()/isNever()/implies().')
 
-  def ccode(self):
+  def ccode(self, nameOf=str):
+    """The guard as an expression; `nameOf` says what the code calls a condition."""
     if self.isAlways():
       return 'true'
     if self.isNever():
       return 'false'
     # a by-value operand is named directly, a by-pointer one is dereferenced
-    printvar = lambda var: f'{var}' if var.isPassedByValue() \
-                           else f'{var}[{var.memoryLayout.addressString(Indices())}]'
+    printvar = lambda var: nameOf(var) if var.isPassedByValue() \
+                           else f'{nameOf(var)}[{var.memoryLayout.addressString(Indices())}]'
     formatlit = lambda var, polarity: printvar(var) if polarity else f'!{printvar(var)}'
     # In the order in which the literals were joined: a condition that is computed
     # under another one stands behind it (see visit_Assign), so that nobody reads

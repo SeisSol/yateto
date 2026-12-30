@@ -589,6 +589,17 @@ class TensorAttributes:
   of a damage or a plasticity model, must not claim it, and neither can a
   temporary, which lives for one call.
 
+  `padded` says what lies behind the data. `32` claims that what every
+  element of the batch has of this tensor begins at a multiple of 32 bytes,
+  wherever the kernel is told to find it, and that the memory is the tensor's
+  up to the next multiple of 32 bytes behind its last entry: nobody reads
+  what is there, so a kernel may write over it. A device moves its memory in
+  blocks of such a size, and one that a kernel fills costs it much less than
+  one of which it has to keep a part. Without the claim, what follows may be
+  the data of the next element, and stays as it is. Whoever allocates the
+  data has to see to it; the size of the tensor does not change. A temporary
+  is the kernel's own already, so there is nothing to claim.
+
   Every attribute so far *permits*: it allows an optimization and asks for
   none, so a generator that ignores it builds the kernel it built before,
   which is correct. That is why they travel outside the interface version,
@@ -602,8 +613,9 @@ class TensorAttributes:
   """
 
   TEMPORAL = 'temporal'
+  PADDED = 'padded'
   #: The attributes, and the values each one takes.
-  KNOWN = {TEMPORAL: ('invariant',)}
+  KNOWN = {TEMPORAL: ('invariant',), PADDED: (16, 32, 64, 128)}
 
   def __init__(self, attrs=None):
     attrs = dict(attrs) if attrs else {}
@@ -623,6 +635,12 @@ class TensorAttributes:
   def timeInvariant(self):
     """Whether the data is claimed not to change over the time loop."""
     return self._attrs.get(self.TEMPORAL) == 'invariant'
+
+  @property
+  def padded(self):
+    """The size of the blocks of bytes, the first of which begins with the data,
+    that belong to it as a whole. None, if there is no claim."""
+    return self._attrs.get(self.PADDED)
 
   def as_dict(self):
     """The attributes as the external code generators get them.
@@ -834,6 +852,10 @@ class Tensor(IdentifiedType):
       # there is no time loop for it to be invariant over.
       raise ValueError(f'{self._name} is a temporary; it cannot claim to stay '
                        f'the same over the time loop.')
+    if attributes.padded is not None and self.temporary:
+      # Where it lies, and what lies behind it, is the generator's to say.
+      raise ValueError(f'{self._name} is a temporary; there is no memory of the '
+                       f'caller behind it to claim.')
     self._attrs = attributes
 
   def _setSparsityPattern(self, spp, setOnlyGroupSpp=False):

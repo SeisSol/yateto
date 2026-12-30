@@ -407,10 +407,16 @@ class TestExportedAttributes:
         assert 'attrs' not in described['Q']
         assert 'attrs' not in described['out']
 
-    def test_the_claim_is_the_only_difference(self):
+    def test_the_rest_of_the_last_block_reaches_it_as_a_number(self):
+        _, described = self._product({'padded': 32})
+        assert described['star']['attrs'] == {'padded': 32}
+        assert 'attrs' not in described['Q']
+
+    @pytest.mark.parametrize('attrs', [{'temporal': 'invariant'}, {'padded': 32}])
+    def test_the_claim_is_the_only_difference(self, attrs):
         # Including the version: ignoring it gets nothing wrong.
         plain, _ = self._product()
-        claimed, _ = self._product({'temporal': 'invariant'})
+        claimed, _ = self._product(attrs)
         for tensor in claimed['tensors']:
             tensor.pop('attrs', None)
         assert claimed == plain

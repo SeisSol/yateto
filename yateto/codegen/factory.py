@@ -841,7 +841,9 @@ class ExportGenerator:
     (`TensorAttributes`), present only where it states something. Every
     attribute in there permits an optimization and asks for none -- `temporal:
     'invariant'` permits computing what depends on such data alone once,
-    ahead of the time loop -- so an exporter that does not read one builds the
+    ahead of the time loop, and `padded: 32` permits writing over what lies
+    behind the data in whole blocks of 32 bytes -- so an exporter that does not
+    read one builds the
     kernel it built before, which is correct. Being among `attrs` is what
     lists a key as safe to ignore: a reader skips the ones it does not know.
   - what an exporter declares about itself -- `DEVICE_LAYOUTS`, and with it

@@ -281,13 +281,14 @@ class TestScalar:
 class TestTensorAttributes:
     """What the caller states about a tensor's data: checked like the kernel's.
 
-    Only `temporal` exists so far, and it only permits: a tensor that claims
-    nothing is no different from one before there were attributes.
+    Every one of them only permits: a tensor that claims nothing is no different
+    from one before there were attributes.
     """
 
     def test_no_attributes_is_no_claim(self):
         attrs = Tensor("A", (2, 2)).attributes()
         assert attrs.timeInvariant is False
+        assert attrs.padded is None
         assert attrs.as_dict() == {}
         assert attrs == TensorAttributes()
 
@@ -299,7 +300,7 @@ class TestTensorAttributes:
     def test_an_unknown_attribute_is_rejected_with_the_known_ones(self):
         # A misspelt claim does nothing, and nothing tells it from a claim
         # that was never made.
-        with pytest.raises(ValueError, match=r"'temporl'.*known are 'temporal'"):
+        with pytest.raises(ValueError, match=r"'temporl'.*known are 'padded', 'temporal'"):
             Tensor("A", (2, 2), attrs={"temporl": "invariant"})
 
     def test_a_value_the_attribute_does_not_take_is_rejected(self):
@@ -322,6 +323,28 @@ class TestTensorAttributes:
         # It lives for one call.
         with pytest.raises(ValueError, match="temporary"):
             Tensor("T", (2, 2), temporary=True, attrs={"temporal": "invariant"})
+
+    @pytest.mark.parametrize("size", [16, 32, 64, 128])
+    def test_a_tensor_can_claim_the_rest_of_its_last_block(self, size):
+        trace = Tensor("trace", (10, 9), attrs={"padded": size})
+        assert trace.attributes().padded == size
+        assert trace.attributes().as_dict() == {"padded": size}
+        assert not trace.attributes().timeInvariant
+        # Whoever allocates the memory sees to it: the tensor is no larger.
+        assert trace.memoryLayout().requiredReals() == 90
+
+    @pytest.mark.parametrize("size", [0, 24, "32", True])
+    def test_a_block_has_one_of_the_sizes_there_are(self, size):
+        with pytest.raises(ValueError, match="'padded' takes 16, 32, 64, 128, not"):
+            Tensor("trace", (10, 9), attrs={"padded": size})
+
+    def test_a_temporary_has_nothing_behind_it_to_claim(self):
+        with pytest.raises(ValueError, match="temporary"):
+            Tensor("T", (2, 2), temporary=True, attrs={"padded": 32})
+
+    def test_a_tensor_can_make_both_claims(self):
+        star = Tensor("star", (9, 9), attrs={"temporal": "invariant", "padded": 64})
+        assert star.attributes().timeInvariant and star.attributes().padded == 64
 
     def test_a_scalar_takes_attributes_too(self):
         scale = Scalar("scale", attrs={"temporal": "invariant"})
@@ -354,7 +377,7 @@ class TestTensorAttributes:
         # while each one permits. One that changes what the stored numbers mean
         # needs a field of its own and an interface version, not an entry here
         # (TensorAttributes, ExportGenerator); this is the place that notices.
-        assert set(TensorAttributes.KNOWN) == {"temporal"}
+        assert set(TensorAttributes.KNOWN) == {"padded", "temporal"}
 
 
 # ---------------------------------------------------------------------------

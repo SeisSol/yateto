@@ -632,6 +632,10 @@ class Generator(object):
             f'{", ".join(sorted(operations))} cannot take it as immediate.')
 
     with Cpp(fKernels.cpp) as cpp:
+      # Before the headers of the GEMM tools: libxsmm.h includes math.h with
+      # __STRICT_ANSI__ undefined since version 2, and the C++ library of GCC
+      # 15 does not compile that way.
+      cpp.includeSys('cmath')
       for gemm_tool in gemm_cfg.selected:
         for inc in gemm_tool.includes:
           cpp.include(inc)

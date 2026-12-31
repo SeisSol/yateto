@@ -17,7 +17,7 @@ import numpy as np
 import pytest
 
 from yateto import Generator, Tensor, useArchitectureIdentifiedBy
-from yateto.gemm_configuration import GeneratorCollection
+from yateto.gemm_configuration import GeneratorCollection, LIBXSMM_JIT
 
 
 ARCH = 'dhsw'
@@ -102,6 +102,18 @@ class TestKernelHeader:
     def test_single_kernel_has_no_bounds_check(self, tmp_path, arch):
         kernel_h = generate(tmp_path, matmul, arch)['kernel.h']
         assert 'assert(' not in kernel_h
+
+
+class TestKernelSource:
+    def test_the_standard_library_comes_before_the_gemm_tools(self, tmp_path, arch):
+        """LIBXSMM 2 includes math.h with __STRICT_ANSI__ undefined, which the
+        C++ library of GCC 15 only stands if it has been included before."""
+        g = Generator(arch)
+        matmul(g)
+        g.generate(str(tmp_path), namespace='yateto',
+                   gemm_cfg=GeneratorCollection([LIBXSMM_JIT(arch)]))
+        source = (tmp_path / 'kernel.cpp').read_text()
+        assert source.index('#include <cmath>') < source.index('#include "libxsmm.h"')
 
 
 class TestEmission:

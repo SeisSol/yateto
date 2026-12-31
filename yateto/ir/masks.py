@@ -31,18 +31,14 @@ def widenMasks(region):
   instruction that turns several wide integers into numbers.
 
   Whether any or all of the values hold is asked in a loop of its own, whose
-  order does not matter. So that one takes several values at once, too.
+  order does not matter. So that one takes several values at once, too. Asked
+  over two indices, the answers for the second one lie in between: they are
+  as wide as the values they come from. (GCC 13 loses them otherwise, on Arm
+  with SVE: the loop over the second index reads what was in the buffer
+  before.)
   """
-  masks = {}
-  for loop in _loops(region):
-    accesses = [op for op in loop.regions()[0] if isinstance(op, (Load, Store))]
-    for op in accesses:
-      if op.buffer.datatype.isBool():
-        masks[op.buffer.name] = max(masks.get(op.buffer.name, 0), _widest(accesses))
-
-  narrow = _staysNarrow(region)
-  integers = {name: _INTEGERS[size] for name, size in masks.items()
-              if size in _INTEGERS and name not in narrow}
+  integers = {name: _INTEGERS[size] for name, size in _widths(region).items()
+              if size in _INTEGERS}
   for op in region.walk():
     if isinstance(op, (Load, Store, Memset)) and op.buffer.name in integers:
       buffer = op.buffer
@@ -53,8 +49,36 @@ def widenMasks(region):
   return region
 
 
-def _loops(region):
-  return [op for op in region.walk() if isinstance(op, (Loop, Fold))]
+def _widths(region):
+  """By their names, the sizes that the truth values take which may be stored
+  in any: the one of the widest numbers next to them, or next to other truth
+  values that they stand next to."""
+  narrow = _staysNarrow(region)
+  sizes = {}
+  loops = [list(_accesses(op.regions()[0])) for op in region.walk()
+           if isinstance(op, (Loop, Fold))]
+  settled = False
+  while not settled:
+    settled = True
+    for accesses in loops:
+      widest = max((sizes.get(op.buffer.name, op.buffer.datatype.size())
+                    for op in accesses), default=0)
+      for op in accesses:
+        name = op.buffer.name
+        if op.buffer.datatype.isBool() and name not in narrow \
+           and sizes.get(name, 0) < widest:
+          sizes[name] = widest
+          settled = False
+  return sizes
+
+
+def _accesses(region):
+  """What one iteration reads and writes, also for what it folds."""
+  for op in region:
+    if isinstance(op, (Load, Store)):
+      yield op
+    elif isinstance(op, Fold):
+      yield from _accesses(op.region)
 
 
 def _widest(accesses):

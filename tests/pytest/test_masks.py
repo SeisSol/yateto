@@ -85,6 +85,32 @@ class TestWidens:
         assert f'#pragma omp simd reduction({combine}:_acc)' in body
 
 
+    @pytest.mark.parametrize('arch, wide', [('dhsw', 'int64_t'), ('shsw', 'int32_t')])
+    def test_what_lies_between_two_folds_is_as_wide_as_the_mask(self, arch, wide):
+        """GCC 13 loses it otherwise, on Arm with SVE."""
+        A, B, C = (Tensor(name, (N, N)) for name in 'ABC')
+        holds = Tensor('holds', (N, N), datatype=Datatype.BOOL, temporary=True)
+        flag = Tensor('flag', (), datatype=Datatype.BOOL)
+        body = emit([holds['ij'] <= yf.greater(A['ij'], B['ij']),
+                     flag[''] <= yf.any(holds['ij'], 'ij'),
+                     C['ij'] <= yf.where(holds['ij'], A['ij'], B['ij'])], arch)
+        assert storage(body, 'holds') == wide
+        between = re.search(r'(\w+)\[[^\]]*\] = _acc;', body).group(1)
+        assert storage(body, between) == wide
+        assert body.count(f'{wide} _acc = ') == 2
+
+    def test_a_mask_next_to_a_mask_only_is_as_wide(self):
+        mask = Mask(temporary=True)
+        neither = Tensor('neither', (N,), datatype=Datatype.BOOL, temporary=True)
+        # (the guard keeps the loop apart from the one with the numbers)
+        body = emit([mask.decide(), mask.ask(), mask.use(),
+                     yf.assignIf(mask.flag[''], neither['i'], yf.logical_not(mask.holds['i'])),
+                     yf.assignIf(mask.flag[''], Tensor('every', (), datatype=Datatype.BOOL)[''],
+                                 yf.all(neither['i'], 'i'))])
+        assert storage(body, 'holds') == 'int64_t'
+        assert storage(body, 'neither') == 'int64_t'
+
+
 class TestDeclines:
     def test_an_operand_is_stored_as_its_owner_has_it(self):
         mask = Mask()

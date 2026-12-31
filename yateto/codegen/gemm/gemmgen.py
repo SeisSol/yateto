@@ -329,7 +329,9 @@ class GemmGen(object):
         routineCache.addRoutine(routineName, LibxsmmGemmGen(
           self._arch, gemm, sppA, sppARows, sppB, sppBRows, self._gemm_cfg))
       else:
-        routineCache.addRoutine(routineName, ExecuteGemmGen(self._arch, gemm, sppA, sppARows, sppB, sppBRows, self._gemm_cfg, valuesA))
+        tileA = d.sparsityA.blockShape[0] if sppA is not None and valuesA is None else None
+        routineCache.addRoutine(routineName, ExecuteGemmGen(
+          self._arch, gemm, sppA, sppARows, sppB, sppBRows, self._gemm_cfg, valuesA, tileA))
 
     return flops
 
@@ -431,7 +433,7 @@ def pspammCapabilities(cmd):
     return {}
   return capabilities if isinstance(capabilities, dict) else {}
 
-def pspammArch(host, rows, datatype, masked=()):
+def pspammArch(host, rows, datatype, masked=(), tile=None):
   """How PSpaMM calls the architecture `host` for a product with `rows` rows of
   `datatype`, or None where it cannot do one.
 
@@ -442,35 +444,50 @@ def pspammArch(host, rows, datatype, masked=()):
 
   `masked` lists the architectures (hsw for AVX2) on which the routine of this
   product takes any number of rows all the same, see `PSpaMM.masked`.
+
+  Of a sparse A, a routine reads whole vectors: `tile` is the number of rows, a
+  power of two, that the pattern of A has all entries of or none, in every
+  column (`Sparsity.blockShape`). None stands for an A that is dense, or that
+  the routine does not read.
   """
-  size = rows * datatype.size()
+  masks = False
   if host in ['hsw', 'naples', 'rome', 'milan', 'avx2-256']:
     # names are Zen1, Zen2, Zen3, respectively
     # no explicit support for these archs yet, but they have the same instruction sets (AVX2+FMA3) that HSW also needs
-    return 'hsw' if 'hsw' in masked or size % 32 == 0 else 'hsw128' if size % 16 == 0 else None
-  if host == 'avx2-128':
-    return 'hsw128' if 'hsw' in masked or size % 16 == 0 else None
-  if host == 'lasx':
-    return 'lasx' if size % 32 == 0 else 'lsx' if size % 16 == 0 else None
-  if host == 'lsx':
-    return 'lsx' if size % 16 == 0 else None
-  if host in ['thunderx2t99', 'neon'] or host.startswith('apple-m'):
-    return 'arm' if size % 16 == 0 else None
-  if host == 'a64fx':
-    return 'arm_sve512'
-  if host.startswith('sve'):
-    return f'arm_{host}' # TODO(David): rename to sveLEN only
-  if host in ['bergamo', 'turin']:
-    return 'skx'
-  if host.startswith('avx10'):
-    return 'knl' + host[6:]
-  return host
+    vectors, masks = [('hsw', 32), ('hsw128', 16)], 'hsw' in masked
+  elif host == 'avx2-128':
+    vectors, masks = [('hsw128', 16)], 'hsw' in masked
+  elif host == 'lasx':
+    vectors = [('lasx', 32), ('lsx', 16)]
+  elif host == 'lsx':
+    vectors = [('lsx', 16)]
+  elif host in ['thunderx2t99', 'neon'] or host.startswith('apple-m'):
+    vectors = [('arm', 16)]
+  elif host == 'a64fx':
+    vectors, masks = [('arm_sve512', 64)], True
+  elif host.startswith('sve'):
+    vectors, masks = [(f'arm_{host}', int(host[3:]) // 8)], True # TODO(David): rename to sveLEN only
+  elif host in ['bergamo', 'turin']:
+    vectors, masks = [('skx', 64)], True
+  elif host.startswith('avx10'):
+    vectors, masks = [('knl' + host[6:], int(host[6:]) // 8)], True
+  elif host.startswith('rvv'):
+    vectors, masks = [(host, int(host[3:]) // 8)], True
+  else: # knl, skx
+    vectors, masks = [(host, 64)], True
+
+  size = datatype.size()
+  for name, vector in vectors:
+    if (masks or rows * size % vector == 0) and (tile is None or tile * size >= vector):
+      return name
+  return None
 
 class ExecuteGemmGen(RoutineGenerator):
-  def __init__(self, arch, gemmDescr, sppA, sppARows, sppB, sppBRows, gemm_cfg, valuesA=None):
+  def __init__(self, arch, gemmDescr, sppA, sppARows, sppB, sppBRows, gemm_cfg, valuesA=None, tileA=None):
     """valuesA, by the entries of sppA, are the values of a sparse A for the
     generator to build into the routine (PSpaMM's --abake); None where the
-    routine reads A."""
+    routine reads A. tileA is the number of rows in which the entries of a
+    sparse A come that it reads, see `pspammArch`."""
     self._arch = arch
     self._gemmDescr = gemmDescr
     self._sppA = sppA
@@ -481,7 +498,9 @@ class ExecuteGemmGen(RoutineGenerator):
     self._mode = gemm_cfg.operation_name
     self._cmd = gemm_cfg.cmd
     self._blockSize = gemm_cfg.blockSize(gemmDescr['M'], gemmDescr['N'], gemmDescr['K']) if hasattr(gemm_cfg, 'blockSize') else dict()
-    self._masked = gemm_cfg.masked(valuesA is not None, sppB is not None, gemmDescr['datatypeC']) if hasattr(gemm_cfg, 'masked') else ()
+    self._pspammArch = None
+    if hasattr(gemm_cfg, 'architecture'):
+      self._pspammArch = gemm_cfg.architecture(gemmDescr['M'], gemmDescr['datatypeC'], valuesA is not None, sppB is not None, tileA)
     self._tiled = gemm_cfg.tiled(valuesA is not None, sppB is not None) if hasattr(gemm_cfg, 'tiled') else False
 
   def __eq__(self, other):
@@ -543,8 +562,7 @@ Stderr: {result.stderr}""")
         Datatype.F64: 'D'
       }[self._gemmDescr['datatypeC']]
 
-      pspamm_arch = pspammArch(cpu_arch, self._gemmDescr['M'], self._gemmDescr['datatypeC'], self._masked)
-      assert pspamm_arch is not None, 'PSpaMM.supported tells which products it can do'
+      assert self._pspammArch is not None, 'PSpaMM.supported tells which products it can do'
       argList = [
         self._cmd,
         self._gemmDescr['M'],
@@ -556,7 +574,7 @@ Stderr: {result.stderr}""")
         self._gemmDescr['alpha'],
         self._gemmDescr['beta'],
         '--arch',
-        pspamm_arch,
+        self._pspammArch,
         '--output_funcname',
         routineName,
         '--output_filename',

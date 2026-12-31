@@ -7,6 +7,10 @@ rows are the simulations, and nothing is to pad them. AVX2 has vectors of half
 the width for those; what fills none of them is not for PSpaMM, but where it
 builds the values of a sparse A in: the kernel for those masks the last rows
 itself (see test_pspamm_values.py).
+
+Of a sparse A that it reads, PSpaMM takes whole vectors, on every host. The
+pattern has to be complete in the vectors of the routine then, and not in the
+ones that the build aligns to.
 """
 from __future__ import annotations
 
@@ -14,12 +18,14 @@ import os
 import shutil
 import subprocess
 
+import numpy as np
 import pytest
 
 from yateto import Generator, Tensor
 from yateto.arch import HostArchDefinition, deriveArchitecture, fixArchitectureGlobal
 from yateto.codegen.gemm import gemmgen
 from yateto.gemm_configuration import DENSE, GeneratorCollection, PSpaMM
+from yateto.memory import AlignedCSCMemoryLayout
 from yateto.type import Datatype
 
 
@@ -62,6 +68,19 @@ class TestTheArchitecture:
     def test_of_another_host_does_not_change_with_the_masks_of_avx2(self):
         assert gemmgen.pspammArch('neon', 1, Datatype.F64, ('hsw',)) is None
 
+    @pytest.mark.parametrize('host, datatype, tile, expected', [
+        ('hsw', Datatype.F64, 8, 'hsw'), ('hsw', Datatype.F64, 4, 'hsw'), ('hsw', Datatype.F64, 2, 'hsw128'),
+        ('hsw', Datatype.F64, 1, None), ('hsw', Datatype.F32, 4, 'hsw128'), ('avx2-128', Datatype.F64, 2, 'hsw128'),
+        ('lasx', Datatype.F64, 4, 'lasx'), ('lasx', Datatype.F64, 2, 'lsx'), ('lsx', Datatype.F64, 1, None),
+        ('neon', Datatype.F64, 2, 'arm'), ('apple-m1', Datatype.F32, 2, None),
+        ('skx', Datatype.F64, 8, 'skx'), ('skx', Datatype.F64, 4, None), ('turin', Datatype.F32, 8, None),
+        ('avx10-256', Datatype.F64, 4, 'knl256'), ('avx10-256', Datatype.F64, 2, None),
+        ('a64fx', Datatype.F64, 4, None), ('sve256', Datatype.F64, 4, 'arm_sve256'), ('sve256', Datatype.F64, 2, None),
+        ('rvv128', Datatype.F64, 2, 'rvv128'), ('rvv512', Datatype.F64, 4, None),
+    ])
+    def test_has_vectors_no_longer_than_the_blocks_of_a_sparse_A(self, host, datatype, tile, expected):
+        assert gemmgen.pspammArch(host, 16, datatype, tile=tile) == expected
+
 
 def aligned(name, alignment):
     """The architecture `name` in double precision, aligned to `alignment` bytes."""
@@ -76,6 +95,32 @@ def test_the_tool_leaves_rows_that_fill_no_vector_to_others(rows, takes):
 
     assert takes == pspamm.supported(rows, 4, 8, DENSE, DENSE, False, False, 1.0, 0.0, True, True,
                                      Datatype.F64, Datatype.F64, Datatype.F64, 'cpu')
+
+
+def inBlocks(rows, block):
+    """A pattern with six columns that has every other block of rows, and in the next column the others."""
+    pattern = np.zeros((rows, 6), dtype=bool)
+    for column in range(6):
+        for start in range(block * (column % 2), rows, 2 * block):
+            pattern[start:start + block, column] = True
+    return pattern
+
+
+@pytest.mark.skipif(shutil.which('pspamm-generator') is None, reason='needs the program of PSpaMM')
+@pytest.mark.parametrize('host, alignment, block, takes', [
+    ('hsw', 32, 4, True), ('hsw', 16, 4, True), ('hsw', 16, 2, True), ('skx', 64, 8, True), ('skx', 32, 4, False),
+])
+def test_a_sparse_A_that_is_read_in_a_build_that_aligns_to_less(tmp_path, host, alignment, block, takes):
+    """PSpaMM stops where a vector of its routine is not whole in the pattern."""
+    arch = aligned(host, alignment)
+    g = Generator(arch)
+    A = Tensor('A', (8, 6), inBlocks(8, block), memoryLayoutClass=AlignedCSCMemoryLayout)
+    B = Tensor('B', (6, 3))
+    C = Tensor('C', (8, 3), alignStride=True)
+    g.add('k', C['ij'] <= A['ik'] * B['kj'])
+    g.generate(str(tmp_path), gemm_cfg=GeneratorCollection([PSpaMM(arch)]))
+
+    assert takes == ('pspamm_asparse_' in (tmp_path / 'subroutine.cpp').read_text())
 
 
 def runsAVX2():

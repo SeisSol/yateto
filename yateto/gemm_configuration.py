@@ -386,34 +386,37 @@ class PSpaMM(CodeGenerator):
     (`baked`), and stops there where B is sparse as well."""
     return baked and sparseB and 'blocked' in self.capabilities().get('aformat', ())
 
+  def architecture(self, m, datatype, baked, sparseB, tile):
+    """How PSpaMM calls the host for a product with `m` rows, or None where it
+    cannot do one. It builds the values of A in (`baked`), or reads an A that
+    is dense or whose entries come in `tile` rows, see `pspammArch`."""
+    from .codegen.gemm.gemmgen import pspammArch
+    return pspammArch(self._arch.host_name.lower(), m, datatype, self.masked(baked, sparseB, datatype), tile)
+
   def archSupported(self):
     supported_set = {'rvv128', 'rvv256', 'rvv512', 'rvv1024', 'rvv2048', 'rvv4096', 'thunderx2t99', 'knl', 'skx', 'a64fx', 'hsw', 'naples', 'rome', 'milan', 'bergamo', 'turin', 'neon', 'sve128', 'sve256', 'sve512', 'sve1024', 'sve2048', 'apple-m1', 'apple-m2', "apple-m3", "apple-m4", 'avx2-128', 'avx2-256', 'avx10-128', 'avx10-256', 'avx10-512', 'lsx', 'lasx'}
     return self._arch.host_name.lower() in supported_set
 
   def supported(self, m, n, k, sparseA, sparseB, transA, transB, alpha,
                 beta, alignedA, alignedC, datatypeA, datatypeB, datatypeC, target):
-    from .codegen.gemm.gemmgen import pspammArch
+    if not self.archSupported():
+      return False
     baked = self.bakes(sparseA)
-    if pspammArch(self._arch.host_name.lower(), m, datatypeC, self.masked(baked, not sparseB.dense, datatypeC)) is None:
+    # NOTE: PSpaMM vectorizes over rows of A: it needs whole vectors of a sparse
+    # A, and move_register_block() raises NotImplementedError otherwise, but for
+    # an A whose values it builds in, which it lays out itself.
+    tile = None if sparseA.dense or baked else sparseA.blockShape[0]
+    if self.architecture(m, datatypeC, baked, not sparseB.dense, tile) is None:
       return False
     # NOTE: PSpaMM 0.3.0+ supports SIMD-aligned block sparsity in A (which is currently covered by sparseA + alignedA)
     # also, it supports for AVX512/10 and SVE unaligned matmuls in 0.3.1
     noAlign = self._arch.host_name.lower() in {'thunderx2t99', 'knl', 'skx', 'a64fx', 'bergamo', 'turin', 'sve128', 'sve256', 'sve512', 'sve1024', 'sve2048', 'avx10-128', 'avx10-256', 'avx10-512'}
-    # PSpaMM vectorizes over rows of A: it needs whole `alignedReals`-row
-    # columns, and move_register_block() raises NotImplementedError otherwise,
-    # but for an A whose values it builds in, which it lays out itself.
-    # whole vectors of the host: under a device layout rule the layouts'
-    # columns are narrower than that (`Architecture.cpuAlignment`)
-    width = self._arch.cpuAlignment() if hasattr(self._arch, 'cpuAlignment') else self._arch
-    vectorTile = (width.alignedReals, 1)
-    if not baked and not sparseA.respects(vectorTile):
-      return False
     # it finds the values of a sparse operand that it reads by counting
     if sparseB.scattered or (sparseA.scattered and not baked):
       return False
     alignment = (not sparseA.dense) and (alignedA or baked) \
              or sparseA.dense and (noAlign or alignedA)
-    return self.archSupported() and (alignedC or noAlign) and alignment and (not transA and not transB) and target == 'cpu' and self._equalType(datatypeA, datatypeB, datatypeC, [Datatype.BF16, Datatype.F16, Datatype.F32, Datatype.F64])
+    return (alignedC or noAlign) and alignment and (not transA and not transB) and target == 'cpu' and self._equalType(datatypeA, datatypeB, datatypeC, [Datatype.BF16, Datatype.F16, Datatype.F32, Datatype.F64])
 
   def preference(self, m, n, k, sparseA, sparseB, transA, transB, alpha, beta, alignedA, alignedC, datatypeA, datatypeB, datatypeC, target):
     if sparseB:

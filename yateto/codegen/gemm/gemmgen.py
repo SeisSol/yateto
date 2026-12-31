@@ -126,19 +126,22 @@ class GemmGen(object):
       sppB = d.rightTerm.memoryLayout.entries(k, n)
       sppBRows = d.rightTerm.memoryLayout.shape()[0]
 
+      # where the entries of B lie along k, but for those that are not multiplied
+      # (a column layout lists the entries in all rows, not just in those of the window)
+      inB = [entry[0] for entry in sppB if 0 <= entry[0] < k.size()]
+
     if d.isACsc and d.isBCsc:
       # count the flops by splitting into outer products (i.e. partition by k)
       # for each outer product, we need to compute all-by-all nonzero entries for m and n
       # in essence: flops = 2 * sum(1 for ae in sppA for be in sppB if ae[1] == be[0]); then simplify this calculation
-      # (a column layout lists the entries of B in other rows than those of k as well)
 
       mcount = np.bincount(np.array([kk for _,kk in sppA], dtype=int), minlength=k.size())
-      ncount = np.bincount(np.array([kk for kk,_ in sppB if 0 <= kk < k.size()], dtype=int), minlength=k.size())
+      ncount = np.bincount(np.array(inB, dtype=int), minlength=k.size())
       flops = 2 * int(np.dot(ncount, mcount))
     elif d.isACsc:
       flops = 2 * n.size() * len(sppA)
     elif d.isBCsc:
-      flops = 2 * m.size() * len(sppB)
+      flops = 2 * m.size() * len(inB)
     else:
       flops = 2 * m.size() * n.size() * k.size()
 

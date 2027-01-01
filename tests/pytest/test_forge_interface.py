@@ -157,3 +157,78 @@ class TestGemmForgeFactors:
         call = self.call(lambda A, B, C: C['ij'] <= -2.0 * A['ik'] * B['kj'])
         assert forge['alpha'] == 'alpha'
         assert call.startswith('gemm_alpha_0(-2.0, ')
+
+
+class TestChainForgeFactors:
+    """How the scale factor of a chain of GEMMs reaches chainforge.
+
+    chainforge writes a number into the kernel. It takes anything else by the
+    name of an argument, and joins the arguments of its call as strings. A
+    stand-in does the same.
+    """
+
+    @pytest.fixture
+    def forge(self, monkeypatch):
+        import sys
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+        from yateto.codegen.fused_gemms.factory import GBSpec
+
+        seen = {}
+
+        class Generator:
+            def __init__(self, gemms, context):
+                seen['factors'] = [gemm.alpha for gemm in gemms]
+
+            def register(self):
+                pass
+
+            def get_base_name(self):
+                return 'chain'
+
+            def generate_call_site(self, matrices, offsets, alpha, beta, *rest):
+                factors = [factor for factor in (alpha, beta) if not isinstance(factor, float)]
+                return f'chain({", ".join(factors + list(matrices.values()))});'
+
+        common = MagicMock(GemmDescr=lambda alpha, **_: SimpleNamespace(alpha=alpha, compute_flops=lambda: 0))
+        for name, module in {'chainforge': MagicMock(),
+                             'chainforge.interfaces': MagicMock(),
+                             'chainforge.common': common,
+                             'chainforge.backend': MagicMock(),
+                             'chainforge.backend.generator': MagicMock(Generator=Generator)}.items():
+            monkeypatch.setitem(sys.modules, name, module)
+        # what imports chainforge does so again, here and after the test
+        monkeypatch.delitem(sys.modules, 'yateto.codegen.fused_gemms.external_generator', raising=False)
+        monkeypatch.setattr(GBSpec, 'gb_spec', True)
+        yield seen
+        sys.modules.pop('yateto.codegen.fused_gemms.external_generator', None)
+        MemoryLayout.DEFAULT_ALIGNMENT_ARCH = None
+
+    def call(self, factor):
+        from yateto import Tensor
+        from yateto.ast.cost import FusedGemmsBoundingBoxCostEstimator
+        from yateto.codegen.cache import RoutineCache
+        from yateto.codegen.datacache import DataCache
+        from yateto.codegen.visitor import OptimizedKernelGenerator
+        from yateto.gemm_configuration import GemmForge, GeneratorCollection
+        from yateto.generator import Kernel
+
+        arch = useArchitectureIdentifiedBy('dhsw', 'dsm_86', 'cuda')
+        A, B, C, D = (Tensor(name, (8, 8)) for name in 'ABCD')
+        kernel = Kernel('k', D['ij'] <= factor * A['ik'] * B['kl'] * C['lj'], target='gpu')
+        kernel.prepareUntilUnitTest(arch)
+        kernel.prepareUntilCodeGen(FusedGemmsBoundingBoxCostEstimator, True, True)
+        outline = OptimizedKernelGenerator(arch, RoutineCache(), DataCache(), {}).generateKernelOutline(
+            kernel.nonZeroFlops, kernel.cfg, GeneratorCollection([GemmForge(arch)]), 'gpu')
+        return next(line for line in outline.function.splitlines() if 'chain(' in line).strip()
+
+    @pytest.mark.parametrize('factor', [2.0, 2])
+    def test_a_number_is_part_of_the_kernel(self, forge, factor):
+        call = self.call(factor)
+        assert forge['factors'] == [1.0, 2.0] and '2' not in call
+
+    @pytest.mark.parametrize('name', ['s', 's(1)'])
+    def test_a_factor_known_at_run_time_is_an_argument(self, forge, name):
+        from yateto import Scalar
+        call = self.call(Scalar(name))
+        assert forge['factors'] == [1.0, 'alpha'] and call.startswith(f'chain({name}, ')

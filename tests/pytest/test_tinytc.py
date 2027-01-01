@@ -55,6 +55,19 @@ def test_a_chain_keeps_its_intermediate_result_on_the_device(precision, tmp_path
   assert f'{ctype}** C, long extraOffset_C' in prototype
 
 
+def test_a_chain_takes_a_factor_known_at_run_time_from_the_caller(precision, tmp_path):
+  A, B, C = Tensor('A', (9, 7)), Tensor('B', (7, 5)), Tensor('C', (9, 5))
+  D, s = Tensor('D', (5, 5)), Scalar('s(1)')
+  [function], [prototype] = generate(precision, tmp_path, C['ij'] <= s * A['ik'] * B['kl'] * D['lj'])
+  real, ctype = {'d': ('f64', 'double'), 's': ('f32', 'float')}[precision]
+  assert function.startswith(f'func @fused_gemm(%alpha: {real},')
+  first, last = re.findall(r'gemm\.n\.n (%\w+), ', function)
+  assert f'{first} = constant 1.0 : {real}' in function and last == '%alpha'
+  assert f'{ctype} alpha, {ctype} const** ' in prototype
+  [call] = re.findall(r'tinytc_wrapper_\w+\((.*)\);', (tmp_path / 'kernel.cpp').read_text())
+  assert 's(1)' in call.split(', ')
+
+
 @pytest.mark.parametrize('add', [False, True])
 def test_a_copy_takes_its_factor_from_the_caller(precision, add, tmp_path):
   C, E, s = Tensor('C', (9, 5)), Tensor('E', (9, 5)), Scalar('s')

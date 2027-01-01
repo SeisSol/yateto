@@ -21,6 +21,8 @@ class FusedGemmsTinytc:
         tensors = dict()
         is_constant = dict()
         modified = set()
+        factors = []
+        factor_args = []
         bb = RegionBuilder()
         gid = bb.add(GroupIdInst())
 
@@ -87,8 +89,16 @@ class FusedGemmsTinytc:
                 return ([IntImmValue(IntegerType.index, o) for o in offsets],
                         [IntImmValue(IntegerType.index, s) for s in sizes])
 
-            alpha = bb.add(
-                ConstantInst(toTinyTCImmediate(res.datatype, statement.alpha)))
+            if isinstance(statement.alpha, (int, float)):
+                alpha = bb.add(
+                    ConstantInst(toTinyTCImmediate(res.datatype, statement.alpha)))
+            else:
+                # known only at run time, so the caller hands it over; only the
+                # last GEMM of a chain has such a factor
+                alpha = LocalValue(toTinyTCType(res.datatype), 'alpha')
+                factors.append(alpha)
+                factor_args.append(
+                    TinytcScalarKernelArgument('alpha', res.datatype, str(statement.alpha)))
             op1_sub = bb.add(
                 SubviewInst(op1_val, *offsetSizeLists(op1.memoryLayout, m, k)))
             op2_sub = bb.add(
@@ -107,7 +117,7 @@ class FusedGemmsTinytc:
 
         ast = bb.get_product()
         hash_ = hashlib.sha256(Dump().visit(ast).encode()).hexdigest()
-        kernel = Function(f'fused_gemm_{hash_}', args.values(), ast)
+        kernel = Function(f'fused_gemm_{hash_}', [*factors, *args.values()], ast)
         AssignIdentifiers().visit(kernel)
 
         wrapper_args = []
@@ -116,7 +126,7 @@ class FusedGemmsTinytc:
             wrapper_args.append(
                 TinytcKernelArgument(name, tensors[key].datatype, key, is_constant[key],
                                      tensors[key].is_temporary, key in modified))
-        wrapper = TinytcWrapper(kernel, wrapper_args)
+        wrapper = TinytcWrapper(kernel, factor_args + wrapper_args)
         cpp(wrapper.call())
         prototype = wrapper.prototype()
         routineCache.addRoutine(prototype,

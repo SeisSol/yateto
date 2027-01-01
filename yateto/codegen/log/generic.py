@@ -108,6 +108,9 @@ class Generic(object):
     if fixed:
       Aeqspp, Beqspp = self._meeting(Aeqspp, Beqspp, Ceqspp)
 
+    if fixed:
+      Aeqspp, Beqspp = self._meeting(Aeqspp, Beqspp, Ceqspp)
+
     immediate = lambda term: immediateByAddress(term) if isImmediate(term) else None
     # The values of an operand that the GEMM takes as the tensor is laid out,
     # for a generator that builds them into its routine. Where the GEMM sees

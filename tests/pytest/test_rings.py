@@ -204,7 +204,7 @@ class TestGeneratedRings:
         body = body[:body.index('\n  }\n')]
         # one loop nest, with alpha inside it -- not a separate scaling pass
         assert 'alpha *' in body
-        assert body.count('for (int n') == 1
+        assert body.count('for (int m') == 1
 
     def test_every_loop_variable_used_is_declared(self, arch, tensors):
         t = tensors

@@ -22,7 +22,7 @@ def fusedVariants(memLayout, I, P, M, prune = False):
   D = set(d for d in D if memLayout.mayFuse(sorted(P[i] for i in d)))
   return D
 
-def LoG(contraction, Aperm = None, Bperm = None, Cperm = None):
+def LoG(contraction, Aperm = None, Bperm = None, Cperm = None, pointwise = False):
   L = contraction.leftTerm()
   R = contraction.rightTerm()
   I = contraction
@@ -79,7 +79,7 @@ def LoG(contraction, Aperm = None, Bperm = None, Cperm = None):
   for m in sorted(MC):
     for n in sorted(NC):
       for k in sorted(KC):
-        log = LoopOverGEMM(I.indices, L, R, m, n, k)
+        log = LoopOverGEMM(I.indices, L, R, m, n, k, pointwise)
         cost = log.cost()
         if cost < minCost:
           minCost = cost

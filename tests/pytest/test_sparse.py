@@ -435,7 +435,7 @@ class TestAProductOfTwoSparseOperands:
         kernel = Tensor('O', (2, 7))['mn'] <= A['mk'] * B['lk'] * Tensor('C', (6, 7), spp=spp)['ln']
         size, statements = self._statements(tmp_path, kernel)
         assert {column for _, column, _ in statements} == set(range(4))
-        assert len(statements) == 2 * 5 * 4
+        assert len(statements) == 2 * 4
         assert 8 * (max(address for *_, address in statements) + 1) <= size
 
     def test_rows_that_nothing_reads(self, tmp_path):
@@ -447,5 +447,5 @@ class TestAProductOfTwoSparseOperands:
         kernel = Tensor('O', (7, 2))['mn'] <= Tensor('C', (7, 6), spp=spp)['ml'] * (A['lk'] * B['kn'])
         size, statements = self._statements(tmp_path, kernel)
         assert {row for row, *_ in statements} == set(range(4))
-        assert len(statements) == 4 * 5 * 2
+        assert len(statements) == 4 * 2
         assert 8 * (max(address for *_, address in statements) + 1) <= size

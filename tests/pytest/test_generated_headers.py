@@ -16,7 +16,8 @@ import subprocess
 import numpy as np
 import pytest
 
-from yateto import Generator, Tensor, useArchitectureIdentifiedBy
+import yateto.functions as yf
+from yateto import Generator, Scalar, Tensor, useArchitectureIdentifiedBy
 from yateto.gemm_configuration import GeneratorCollection
 
 
@@ -62,6 +63,17 @@ class TestTensorHeader:
     def test_single_tensor_has_no_index_function(self, tmp_path, arch):
         tensor_h = generate(tmp_path, matmul, arch)['tensor.h']
         assert 'index(' not in tensor_h
+
+    def test_every_scalar_of_a_kernel_has_a_class(self, tmp_path, arch):
+        """Also one that a kernel reads as an operand alone, not as a factor; it had none."""
+        def build(g):
+            a, c = Tensor('a', (5, 5)), Tensor('c', (5, 5))
+            g.add('k', c['ij'] <= Scalar('factor') * yf.maximum(a['ij'], Scalar('floor')))
+
+        files = generate(tmp_path, build, arch)
+        for name in ('factor', 'floor'):
+            assert f'struct {name} {{' in files['tensor.h']
+            assert re.search(rf'double {name}\b', files['kernel.h'])
 
 
 class TestKernelHeader:
@@ -170,10 +182,11 @@ class TestDeviceMarkers:
             if ' create(' in line:
                 assert 'YATETO_HOSTDEVICE' in line, line
 
-    def test_host_side_dispatch_stays_on_the_host(self, tmp_path, arch):
+    @pytest.mark.parametrize('function', ['void execute', 'member_function_ptr findExecute'])
+    def test_host_side_dispatch_stays_on_the_host(self, tmp_path, arch, function):
         """execute() goes through a member function pointer into code an
-        external generator emitted for the host; marking it would be a
-        promise the kernel bodies cannot keep."""
+        external generator emitted for the host; marking it, or the lookup of
+        that pointer, would be a promise the kernel bodies cannot keep."""
         def build(g):
             a = Tensor('a', (5, 5))
             b = Tensor('b', (5, 5))
@@ -182,7 +195,7 @@ class TestDeviceMarkers:
                 g.add('fam({})'.format(i), c['ij'] <= a['ik'] * b['kj'])
 
         kernel_h = generate(tmp_path, build, arch)['kernel.h']
-        line = next(l for l in kernel_h.splitlines() if 'void execute(unsigned i0)' in l)
+        line = next(l for l in kernel_h.splitlines() if f'{function}(unsigned i0)' in l)
         assert 'YATETO_HOSTDEVICE' not in line
 
 
@@ -230,20 +243,159 @@ class TestDeviceMarkersOnData:
                    and ' = ' in declaration:
                     pytest.fail(f'{name} marks a datum: {declaration}')
 
+    def test_marked_functions_repeat_the_tables_they_read(self, tmp_path, arch):
+        """nvcc's pass for the device does not know the tables of a class at an
+        index known at run time (see yateto/Marker.h)."""
+        files = generate(tmp_path, self.build, arch)
+        tables = 0
+        for name in ('tensor.h', 'kernel.h'):
+            lines = [line.strip() for line in files[name].splitlines()]
+            for position, line in enumerate(lines):
+                read = re.fullmatch(r'return (\w+)\[.*\];', line)
+                start = max((i for i in range(position) if lines[i].endswith('{')), default=0)
+                if read is None or 'YATETO_HOSTDEVICE' not in lines[start] or read[1] == 'data':
+                    continue
+                local, = [other for other in lines[start:position] if f' {read[1]}[] = ' in other]
+                assert lines[lines.index(local, start) - 1] == '#ifdef YATETO_LOCAL_TABLES'
+                assert lines[lines.index(local, start) + 1] == '#endif'
+                # the one of the class says the same
+                of_class = [other for other in lines[:start] if f' {read[1]}[] = ' in other][-1]
+                assert local.split(' = ')[1] == of_class.split(' = ')[1]
+                tables += 1
+        # the sizes of dQ, and what fam counts of its members
+        assert tables == 1 + 6
+
     @pytest.mark.skipif(shutil.which('nvcc') is None, reason='needs nvcc')
-    def test_the_headers_compile_as_cuda(self, tmp_path, arch):
+    @pytest.mark.parametrize('use', [
+        # the sizes, on the device
+        '__global__ void touch(unsigned* out) {\n'
+        '  out[0] = yateto::tensor::dQ::size(1) + yateto::tensor::a::size();\n'
+        '}\n',
+        # a family of kernels, on the host
+        'void run(yateto::kernel::fam& krnl, unsigned i) { krnl.execute(i); }\n',
+        # what is known of the members at an index that is not, on the device and on the host
+        '__global__ void touch(unsigned i, unsigned long* out) {\n'
+        '  out[0] = yateto::tensor::dQ::size(i) + yateto::kernel::fam::nonZeroFlops(i);\n'
+        '}\n',
+        'unsigned long count(unsigned i) {\n'
+        '  return yateto::tensor::dQ::size(i) + yateto::kernel::fam::nonZeroFlops(i);\n'
+        '}\n',
+    ], ids=['sizes', 'execute', 'tables-device', 'tables-host'])
+    def test_the_headers_compile_as_cuda(self, tmp_path, arch, use):
         gen = tmp_path / 'gen'
         gen.mkdir()
         generate(gen, self.build, arch)
         source = tmp_path / 'device.cu'
         source.write_text(
-            '#include "tensor.h"\n#include "init.h"\n#include "kernel.h"\n'
-            '__global__ void touch(unsigned* out) {\n'
-            '  out[0] = yateto::tensor::dQ::size(1) + yateto::tensor::a::size();\n'
-            '}\n')
+            '#include "tensor.h"\n#include "init.h"\n#include "kernel.h"\n' + use)
         include = pathlib.Path(__file__).resolve().parents[2] / 'include'
         subprocess.run(['nvcc', '-std=c++17', '-c', str(source), '-o', str(tmp_path / 'device.o'),
                         f'-I{include}', f'-I{gen}'], check=True, capture_output=True, text=True)
+
+
+class TestOperandVisitor:
+    """`visitOperands` names what a caller hands over, for code that knows where the tensors lie,
+    but not which of them a kernel asks for."""
+
+    @staticmethod
+    def build(g):
+        a, b, c = (Tensor(name, (5, 5)) for name in 'abc')
+        d_q = [Tensor('dQ({})'.format(i), (5, 5)) for i in range(4)]
+        m = Tensor('M', (5, 5), spp={(i, i): str(1.0 + i) for i in range(5)})
+        x, y = Scalar('x'), [Scalar('y({})'.format(i)) for i in range(3)]
+        g.add('k', c['ij'] <= x * a['ik'] * b['kj'] + y[2] * m['ij'] + c['ij'])
+        for i in range(2):
+            g.add('fam({})'.format(i), d_q[i + 1]['ij'] <= d_q[3 * i]['ik'] * a['kj'])
+
+    @staticmethod
+    def visited(kernel_h, name):
+        body = kernel_h.split(f'struct {name} {{')[1].split('visitOperands(VisitorT&& visit) {')[1]
+        calls = [line.strip() for line in body.split('\n      }')[0].splitlines()]
+        assert calls[:2] == ['', 'static_cast<void>(visit);']
+        return calls[2:]
+
+    def test_it_names_all_a_caller_hands_over(self, tmp_path, arch):
+        kernel_h = generate(tmp_path, self.build, arch)['kernel.h']
+        # (in the order the kernel uses them, the scalars first; M comes from bindGlobals)
+        assert set(self.visited(kernel_h, 'k')) == {
+            'visit(::yateto::KernelOperand<tensor::x, ::yateto::Access::Value>{}, x);',
+            'visit(::yateto::KernelOperand<tensor::y, ::yateto::Access::Value>{}, y(2), 2U);',
+            'visit(::yateto::KernelOperand<tensor::a, ::yateto::Access::Read>{}, a);',
+            'visit(::yateto::KernelOperand<tensor::b, ::yateto::Access::Read>{}, b);',
+            'visit(::yateto::KernelOperand<tensor::c, ::yateto::Access::Write>{}, c);'}
+        assert 'M = pool.M_' in kernel_h
+
+    def test_a_family_of_kernels_names_what_any_of_them_takes(self, tmp_path, arch):
+        kernel_h = generate(tmp_path, self.build, arch)['kernel.h']
+        assert set(self.visited(kernel_h, 'fam')) == {
+            'visit(::yateto::KernelOperand<tensor::a, ::yateto::Access::Read>{}, a);'} | {
+            'visit(::yateto::KernelOperand<tensor::dQ, ::yateto::Access::Write>{{}}, dQ({0}), {0}U);'
+            .format(i) for i in range(4)}
+
+    def test_a_constant_without_values_comes_from_the_caller(self, tmp_path, arch):
+        def build(g):
+            c = Tensor('c', (5, 5))
+            m = [Tensor('M(0)', (5, 5)),
+                 Tensor('M(1)', (5, 5), spp={(i, i): '2.0' for i in range(5)})]
+            g.add('k', c['ij'] <= m[0]['ij'] + m[1]['ij'])
+
+        visited = self.visited(generate(tmp_path, build, arch)['kernel.h'], 'k')
+        assert 'visit(::yateto::KernelOperand<tensor::M, ::yateto::Access::Read>{}, M(0), 0U);' in visited
+        assert not any('M(1)' in line for line in visited)
+
+    def test_a_kernel_without_any_compiles_too(self, tmp_path, arch):
+        """(no warning of an argument nobody uses)"""
+        def build(g):
+            m = Tensor('M', (5, 5), spp={(i, i): '2.0' for i in range(5)})
+            g.add('k', Tensor('c', (5, 5))['ij'] <= m['ij'])
+
+        assert self.visited(generate(tmp_path, build, arch)['kernel.h'], 'k') == [
+            'visit(::yateto::KernelOperand<tensor::c, ::yateto::Access::Write>{}, c);']
+
+    @pytest.mark.skipif(shutil.which('g++') is None, reason='needs a C++ compiler')
+    def test_a_visitor_binds_by_the_tensor(self, tmp_path, arch):
+        """One that knows where each tensor lies binds any kernel with it."""
+        gen = tmp_path / 'gen'
+        gen.mkdir()
+        generate(gen, self.build, arch)
+        source = tmp_path / 'main.cpp'
+        source.write_text('''
+#include "kernel.h"
+#include "tensor.h"
+#include <type_traits>
+using namespace yateto;
+struct Bind {
+  double a[tensor::a::size()], b[tensor::b::size()], c[tensor::c::size()];
+  double dQ[4][tensor::dQ::size(0)];
+  int written{0};
+  template <typename Tensor, Access Use, typename Member, typename... Index>
+  void operator()(KernelOperand<Tensor, Use>, Member& member, Index... index) {
+    written += Use == Access::Write ? 1 : 0;
+    if constexpr (Use == Access::Value) { member = 0.5; }
+    else if constexpr (std::is_same_v<Tensor, tensor::dQ>) { member = dQ[(index + ...)]; }
+    else if constexpr (std::is_same_v<Tensor, tensor::a>) { member = a; }
+    else if constexpr (std::is_same_v<Tensor, tensor::b>) { member = b; }
+    else { static_assert(std::is_same_v<Tensor, tensor::c>); member = c; }
+  }
+};
+int main() {
+  Bind bind;
+  kernel::k k;
+  k.visitOperands(bind);
+  kernel::fam fam;
+  fam.visitOperands(bind);
+  const bool right = k.a == bind.a && k.b == bind.b && k.c == bind.c && k.x == 0.5 &&
+                     k.y(2) == 0.5 && fam.a == bind.a && fam.dQ(3) == bind.dQ[3] &&
+                     fam.dQ(0) == bind.dQ[0] && bind.written == 5;
+  return right ? 0 : 1;
+}
+''')
+        include = pathlib.Path(__file__).resolve().parents[2] / 'include'
+        program = tmp_path / 'main'
+        subprocess.run(['g++', '-std=c++17', '-Wall', '-Wextra', '-Werror', str(source),
+                        '-o', str(program), f'-I{include}', f'-I{gen}'],
+                       check=True, capture_output=True, text=True)
+        subprocess.run([str(program)], check=True)
 
 
 class TestHeaderGuards:

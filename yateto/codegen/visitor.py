@@ -13,6 +13,7 @@ from ..controlflow.graph import Guard
 from ..controlflow.graph import Variable
 from .arrangement import Arrangement, layoutTag
 from .code import Block, Cpp
+from .conditional import ConditionalCount, conditionNames
 from .factory import *
 from .flops import FlopCount
 from .common import BatchedOperationsAux, KernelAttributes
@@ -32,8 +33,12 @@ INLINE = 'inline'
 MODIFIERS = '{} {} {}'.format(HOSTDEVICE, CONSTEXPR, STATIC)
 # For data, not functions. An execution space is a property of code: nvcc
 # refuses one on a variable ("memory qualifier on data member is not
-# allowed"), and a constexpr datum needs none to be read on either side.
+# allowed"), and a constexpr datum needs none to be read on either side, a
+# table at a constant index only (see LOCAL_TABLES).
 DATA_MODIFIERS = '{} {}'.format(CONSTEXPR, STATIC)
+#: Defined (yateto/Marker.h) where a marked function repeats the table that it
+#: reads at an index known at run time.
+LOCAL_TABLES = 'YATETO_LOCAL_TABLES'
 STATIC_INLINE = '{} {} {}'.format(HOSTDEVICE, STATIC, INLINE)
 HOSTDEVICE_INLINE = '{} {}'.format(HOSTDEVICE, INLINE)
 #: Alignment floor, for the image and for every entry in it.
@@ -116,7 +121,9 @@ class KernelGenerator(object):
       value = scalar.expression.ccode(self._arch, self._scalarName)
       cpp(f'{datatype.ctype()} const {scalar.name()} = {value};')
 
-  def generate(self, cpp, cfg, factory,  routineCache, gemm_cfg):
+  def generate(self, cpp, cfg, factory,  routineCache, gemm_cfg, guardedFlops=None):
+    """`guardedFlops`: a ConditionalCount that receives the FLOPs which the
+    factory reports for the single operations."""
     hwFlops = FlopCount()
     # temporary memory required (per element in case of gpu)
     # NOTE: it is required to know in case if the memory is allocated on the heap
@@ -145,9 +152,12 @@ class KernelGenerator(object):
         scalar = self.deduce_scalar(action)
         if action.isRHSExpression():
           prefetchName = '{}.{}'.format(self.PREFETCHVAR_NAME, action.term.node.prefetch.name()) if action.term.node.prefetch is not None else None
-          hwFlops += factory.create(action.term.node, action.result, action.term.variableList(), action.condition, action.add, scalar, prefetchName, routineCache, gemm_cfg)
+          flops = factory.create(action.term.node, action.result, action.term.variableList(), action.condition, action.add, scalar, prefetchName, routineCache, gemm_cfg)
         else:
-          hwFlops += factory.assign(action.result, action.term, action.condition, action.add, scalar, routineCache, gemm_cfg)
+          flops = factory.assign(action.result, action.term, action.condition, action.add, scalar, routineCache, gemm_cfg)
+        hwFlops += flops
+        if guardedFlops is not None:
+          guardedFlops.add([action.getGuard()], flops)
     return hwFlops, required_tmp_mem
 
 class OptimizedKernelGenerator(KernelGenerator):
@@ -158,6 +168,7 @@ class OptimizedKernelGenerator(KernelGenerator):
   NONZEROFLOPS_NAME = 'NonZeroFlops'
   HARDWAREFLOPS_NAME = 'HardwareFlops'
   OUTBOUND_BYTES_NAME = 'OutboundBytes'
+  CONDITIONS_NAME = 'Conditions'
   INBOUND_CONST_BYTES_NAME = 'InboundConstBytes'
   INBOUND_BYTES_NAME = 'InboundBytes'
   MEMBER_FUNCTION_PTR_NAME = 'member_function_ptr'
@@ -165,6 +176,8 @@ class OptimizedKernelGenerator(KernelGenerator):
   TEMP_MAX_MEM_REQUIRED_NAME = 'TmpMaxMemRequiredInBytes'
   BIND_GLOBALS_NAME = 'bindGlobals'
   BIND_GLOBALS_ARGUMENT = 'pool'
+  VISIT_OPERANDS_NAME = 'visitOperands'
+  VISIT_OPERANDS_ARGUMENT = 'visit'
 
 
   def __init__(self, arch, routineCache, dataCache, routine_exporters, namespace='',
@@ -223,7 +236,8 @@ class OptimizedKernelGenerator(KernelGenerator):
                  inMemory=None,
                  reads=None,
                  offered=None,
-                 addressing=None):
+                 addressing=None,
+                 conditional=None):
 
       self.nonZeroFlops = nonZeroFlops
       self.hwFlops = hwFlops
@@ -260,6 +274,9 @@ class OptimizedKernelGenerator(KernelGenerator):
       #: deduced). What the struct's members are -- a pointer or a table of
       #: them, an index list, a stride or a slot to set -- follows from it.
       self.addressing = addressing if addressing is not None else {}
+      #: By the name of the constant that holds the whole of it, what a kernel
+      #: does by the conditions of its statements (`ConditionalCount`).
+      self.conditional = conditional if conditional is not None else {}
 
     @classmethod
     def _addTensor(cls, tensor, tensors):
@@ -273,7 +290,7 @@ class OptimizedKernelGenerator(KernelGenerator):
       else:
         tensors[base_name] = {group}
 
-  def generateKernelOutline(self, nonZeroFlops, cfg, gemm_cfg, target, attrs=None):
+  def generateKernelOutline(self, nonZeroFlops, cfg, gemm_cfg, target, attrs=None, guardedFlops=None):
     # NOTE: sorted, because these become the kernel's scalar members and a set
     #       enumerates in an order PYTHONHASHSEED varies between runs.
     scalarsP = sorted(ScalarsSet().visit(cfg), key=str)
@@ -296,11 +313,12 @@ class OptimizedKernelGenerator(KernelGenerator):
     # so reads from memory after all, is only known once it has been asked.
     functionIO = StringIO()
     function = ''
+    issuedFlops = ConditionalCount()
     with Cpp(functionIO) as fcpp:
       attrs = attrs if attrs is not None else KernelAttributes()
       factory = self._routine_factories[target](fcpp, self._arch, target, attrs,
                                                 self._dataCache)
-      hwFlops, tmp_memory = super().generate(fcpp, cfg, factory, self._routineCache, gemm_cfg)
+      hwFlops, tmp_memory = super().generate(fcpp, cfg, factory, self._routineCache, gemm_cfg, issuedFlops)
       factory.post_generate(self._routineCache)
       factory.freeTmp()
       factory.reset_stream()
@@ -308,11 +326,11 @@ class OptimizedKernelGenerator(KernelGenerator):
       function = functionIO.getvalue()
     inMemory = factory.inMemory
 
-    # A by-value operand is a scalar wherever it turns up, not only in the
-    # scaling slot of an action. Collected here rather than only from there,
-    # because a kernel that uses one both ways would otherwise declare the name
-    # twice -- once by value and once as a pointer -- and not compile.
-    byValue = [var.tensor for var in variables if var.tensor.isPassedByValue()]
+    # A by-value operand is a scalar wherever it turns up (ScalarsSet), not
+    # only in the scaling slot of an action: a kernel that uses one both ways
+    # would otherwise declare the name twice -- once by value and once as a
+    # pointer -- and not compile.
+    #
     # An operand whose data is in the generated code has nothing to pass and
     # nothing to bind: neither a member nor a scalar. It stays in the
     # initializer namespace, where it describes a tensor rather than an
@@ -322,7 +340,7 @@ class OptimizedKernelGenerator(KernelGenerator):
                  if not var.tensor.isPassedByValue()
                  and (var.tensor.isPassedAsArgument()
                       or var.tensor.nameWithNamespace() in inMemory)]
-    for scalar in sorted(set(scalarsP) | set(byValue), key=str):
+    for scalar in scalarsP:
       self.KernelOutline._addTensor(scalar, scalars)
       datatype[scalar.baseNameWithNamespace()] = scalar.getDatatype(self._arch)
     for var in variables:
@@ -378,7 +396,11 @@ class OptimizedKernelGenerator(KernelGenerator):
     # Counted by whoever issued it: a generator working in a precision other
     # than the operation's is the only one that can say what it issued, and
     # in what.
-    hwFlops = hwFlops + FlopCount(factory.flopReport())
+    reported = FlopCount(factory.flopReport())
+    hwFlops = hwFlops + reported
+
+    conditional = self._byCondition(cfg, guardedFlops, issuedFlops, reported,
+                                    inConstTensors, inTensors, outTensors)
 
     # Asked once the kernel is built, because only then does the generator
     # know how it wants to read what it reads, and once the operands are
@@ -437,7 +459,118 @@ class OptimizedKernelGenerator(KernelGenerator):
                               inMemory,
                               {baseName: frozenset(byGroup) for baseName, byGroup in members.items()},
                               {baseName: frozenset(groups) for baseName, groups in offeredMembers.items()},
-                              addressing)
+                              addressing,
+                              conditional)
+
+  def _byCondition(self, cfg, nonZeroFlops, issuedFlops, reported, inConstTensors, inTensors, outTensors):
+    """The counts of a kernel by the conditions of its statements, or none
+    where no statement has one that the caller could know."""
+    if nonZeroFlops is None:
+      return {}
+    hwFlops = issuedFlops
+    if reported:
+      # A generator that takes the kernel as a whole reports its FLOPs as a
+      # whole. They are those of the same statements, and more of them where
+      # it computes on zeros.
+      hwFlops.addLike(int(reported), nonZeroFlops)
+    # an operand is moved where one of the statements that use it runs, and a
+    # condition is read wherever a statement asks for it
+    users = collections.defaultdict(list)
+    for pp in cfg:
+      if pp.action is not None:
+        for var in pp.action.result.variables() | pp.action.variables():
+          users[var].append(pp.action.getGuard())
+        for var in pp.action.guardVariables():
+          users[var].append(Guard.always())
+    guards = {var.tensor.nameWithNamespace(): guards for var, guards in users.items() if var.isGlobal()}
+    def moved(tensors):
+      count = ConditionalCount()
+      for name, size in tensors.items():
+        count.add(guards[name], size)
+      return count
+    counts = {self.NONZEROFLOPS_NAME: nonZeroFlops,
+              self.HARDWAREFLOPS_NAME: hwFlops,
+              self.INBOUND_CONST_BYTES_NAME: moved(inConstTensors),
+              self.INBOUND_BYTES_NAME: moved(inTensors),
+              self.OUTBOUND_BYTES_NAME: moved(outTensors)}
+    return counts if conditionNames(counts.values()) else {}
+
+  def _generateOperandVisitor(self, header, scalars, tensors, writable, isBound, target,
+                              runtimeStrides, runtimeSlots):
+    """A function over the operands a caller hands over, for code that knows where the tensors
+    lie, but not which of them a kernel asks for."""
+    support = '::{}'.format(SUPPORT_LIBRARY_NAMESPACE)
+
+    def described(baseName, access):
+      prefix, member = Tensor.splitBasename(baseName)
+      return '{}::KernelOperand<{}{}::{}, {}::Access::{}>{{}}'.format(
+        support, prefix, InitializerGenerator.TENSOR_NAMESPACE, member, support, access)
+
+    def memberOf(name, group):
+      return '{}({})'.format(name, ', '.join(map(str, group))) if group else name
+
+    def visited(baseName, access, member, group):
+      header('{}({});'.format(self.VISIT_OPERANDS_ARGUMENT, ', '.join(
+        [described(baseName, access), member] + ['{}U'.format(index) for index in group])))
+
+    header('//! Calls `{}` for every operand and every scalar the caller hands over (the constants '
+           'come from'.format(self.VISIT_OPERANDS_ARGUMENT))
+    header('//! `{}`), with the `{}::KernelOperand` it is, the member that takes it, and its index in its '
+           'family.'.format(self.BIND_GLOBALS_NAME, SUPPORT_LIBRARY_NAMESPACE))
+    header('template<typename VisitorT>')
+    with header.Function(self.VISIT_OPERANDS_NAME, 'VisitorT&& {}'.format(self.VISIT_OPERANDS_ARGUMENT)):
+      header('static_cast<void>({});'.format(self.VISIT_OPERANDS_ARGUMENT))
+      for baseName, groups in scalars.items():
+        name = Tensor.splitBasename(baseName)[1]
+        for group in sorted(groups):
+          visited(baseName, 'Value', memberOf(name, group), group)
+      for baseName, groups in tensors.items():
+        name = Tensor.splitBasename(baseName)[1]
+        for group in sorted(self._handedOver(groups, self._families.get(baseName, {}), isBound(baseName))):
+          member = memberOf(name, group)
+          if target == 'gpu':
+            def parameter(which, asked):
+              where = memberOf(BatchedOperationsAux.parameterName(which, baseName), group)
+              return '&' + where if baseName in asked else 'nullptr'
+            member = '{}::BatchMember{{{}, {}, {}, {}}}'.format(
+              support, member,
+              memberOf('{}_{}'.format(BatchedOperationsAux.EXTRA_OFFSET_NAME, name), group),
+              parameter('stride', runtimeStrides), parameter('slot', runtimeSlots))
+          visited(baseName, 'Write' if writable[baseName] else 'Read', member, group)
+    header.emptyline()
+
+  def _generateByCondition(self, header, kernelOutlines, familyStride):
+    """Overloads of the functions that state the counts, which take the
+    conditions of the statements: `nonZeroFlops({.flag = true})`."""
+    names = {index: conditionNames(outline.conditional.values())
+             for index, outline in enumerate(kernelOutlines) if outline and outline.conditional}
+    if not names:
+      return
+    header.emptyline()
+    header('//! The conditions that statements of this kernel run under. Given them, the functions below count what')
+    header('//! the kernel does where they are so; the functions above count all of its statements.')
+    with header.Struct(self.CONDITIONS_NAME):
+      for name in collections.OrderedDict.fromkeys(name for known in names.values() for name in known.values()):
+        header('bool {}{{}};'.format(name))
+    stride = familyStride if familyStride is not None else ()
+    args = ['[[maybe_unused]] {} given'.format(self.CONDITIONS_NAME)]
+    if stride:
+      args.append(typedNdArgs(len(stride), self._arch.uintTypename))
+    for constant in [self.NONZEROFLOPS_NAME, self.HARDWAREFLOPS_NAME, self.INBOUND_CONST_BYTES_NAME,
+                     self.INBOUND_BYTES_NAME, self.OUTBOUND_BYTES_NAME]:
+      function = constant[:1].lower() + constant[1:]
+      with header.Function(function, ', '.join(args), '{} {}'.format(MODIFIERS, self._arch.ulongTypename)):
+        for index, known in names.items():
+          count = kernelOutlines[index].conditional[constant].ccode(
+            {condition: 'given.' + name for condition, name in known.items()})
+          if not stride:
+            header('return {};'.format(count))
+          else:
+            with header.If('{} == {}'.format(indexFun(stride), index)):
+              header('return {};'.format(count))
+        if stride:
+          # a member of the family without conditions
+          header('return {}({});'.format(function, ', '.join(ndargs(len(stride)))))
 
   def arrangements(self):
     """Per tensor, the arrangements the kernels actually read it in."""
@@ -514,9 +647,7 @@ class OptimizedKernelGenerator(KernelGenerator):
     handed = dict()
     for baseName, groups in tensors.items():
       bound = bool(constant.get(baseName)) and not writable.get(baseName)
-      family = families.get(baseName, {})
-      handed[baseName] = {group for group in groups
-                          if not bound or family.get(group) is None or family[group].values() is None}
+      handed[baseName] = cls._handedOver(groups, families.get(baseName, {}), bound)
       operands.append({'name': baseName,
                        'member': Tensor.splitBasename(baseName)[1],
                        'rank': rankOf(groups),
@@ -547,6 +678,13 @@ class OptimizedKernelGenerator(KernelGenerator):
                   for baseName, groups in scalars.items()],
       'kernels': kernels,
     }
+
+  @staticmethod
+  def _handedOver(groups, family, bound):
+    """The members of a family that a caller hands over: all a kernel uses, or, of a constant
+    `bindGlobals` binds, the ones the pool holds no values for."""
+    return {group for group in groups
+            if not bound or family.get(group) is None or family[group].values() is None}
 
   @classmethod
   def _addFromKO(cls, koEntries, entries):
@@ -772,13 +910,16 @@ class OptimizedKernelGenerator(KernelGenerator):
 
     with header.Namespace(self.NAMESPACE):
       with header.Struct(name):
+        # what the constants of the struct are, by their names
+        constantValues = {}
         def addConst(name, attrcall):
+          constantValues[name] = formatArray([attrcall(kernelOutline) if kernelOutline else 0 for kernelOutline in kernelOutlines])
           header('{} {} const {}{} = {};'.format(
             DATA_MODIFIERS,
             self._arch.ulongTypename,
             name,
             brackets,
-            formatArray([attrcall(kernelOutline) if kernelOutline else 0 for kernelOutline in kernelOutlines])
+            constantValues[name]
           ))
 
         addConst(self.NONZEROFLOPS_NAME, lambda ko: ko.nonZeroFlops)
@@ -802,12 +943,8 @@ class OptimizedKernelGenerator(KernelGenerator):
         addConst(self.OUTBOUND_BYTES_NAME, lambda ko: ko.outBytes)
 
         # tmp mem required by a kernel(s)
+        addConst(self.TEMP_MEM_REQUIRED_NAME, lambda ko: ko.tmp_mem_size)
         tmp_mem_list = [kernelOutline.tmp_mem_size if kernelOutline else 0 for kernelOutline in kernelOutlines]
-        header('{} {} const {}{} = {};'.format(DATA_MODIFIERS,
-                                               self._arch.ulongTypename,
-                                               self.TEMP_MEM_REQUIRED_NAME,
-                                               brackets,
-                                               formatArray(tmp_mem_list)))
 
         header('{} {} const {} = {};'.format(DATA_MODIFIERS,
                                              self._arch.ulongTypename,
@@ -977,6 +1114,9 @@ class OptimizedKernelGenerator(KernelGenerator):
             generate_parameter_args(base_name, tensors[base_name], 'slot', 'unsigned')
         header.emptyline()
 
+        self._generateOperandVisitor(header, scalars, tensors, writable, isBound, target,
+                                     runtimeStrides, runtimeSlots)
+
         if len(prefetch) > 0:
           with header.Struct(self.PREFETCHSTRUCT_NAME):
             for baseName, groups in prefetch.items():
@@ -1000,7 +1140,11 @@ class OptimizedKernelGenerator(KernelGenerator):
           indexF = indexFun(familyStride)
           familySize = len(kernelOutlines)
           boundsCheck = 'assert({} < {});'.format(indexF, familySize)
-          with header.Function(self.FIND_EXECUTE_NAME, args, '{} {}'.format(MODIFIERS, self.MEMBER_FUNCTION_PTR_NAME)):
+          # On the host only: the pointers lead to members that are there only,
+          # and so is the table that holds them. (nvcc compiles a marked
+          # function for the device as soon as host code calls it.)
+          with header.Function(self.FIND_EXECUTE_NAME, args,
+                               '{} {} {}'.format(CONSTEXPR, STATIC, self.MEMBER_FUNCTION_PTR_NAME)):
             header(boundsCheck)
             header('return {}[{}];'.format(self.EXECUTE_ARRAY_NAME, indexF))
           with header.Function(self.EXECUTE_NAME, args, '{} void'.format(INLINE)):
@@ -1026,7 +1170,12 @@ class OptimizedKernelGenerator(KernelGenerator):
           with header.Function(funName, args, f'{MODIFIERS} {self._arch.ulongTypename}'):
             if boundsCheck is not None:
               header(boundsCheck)
+              with header.PPIfdef(LOCAL_TABLES):
+                header('{} {} {}[] = {};'.format(
+                  CONSTEXPR, self._arch.ulongTypename, function, constantValues[function]))
             header(f'return {function}{indexer};')
+
+        self._generateByCondition(header, kernelOutlines, familyStride)
 
     for index, kernelOutline in enumerate(kernelOutlines):
       if kernelOutline is None:
@@ -1328,7 +1477,7 @@ class UnitTestGenerator(KernelGenerator):
 
     use_flags = device_test and attrs is not None and attrs.flags
 
-    scalars = ScalarsSet().visit(cfg)
+    scalars = sorted(ScalarsSet().visit(cfg), key=str)
     variables = SortedGlobalsList().visit(cfg)
     # A by-value operand is a scalar wherever it turns up, as it is in the
     # kernel's signature: the kernel takes its value, and there is no buffer,
@@ -1339,10 +1488,6 @@ class UnitTestGenerator(KernelGenerator):
     # Whether the kernel has an index list to be handed (`elementIndices`).
     indexed = device_test and any(self._element(var) is not None and self._element(var).isIndexed()
                                   for var in variables)
-    scalars = {scalar.name(): scalar for scalar in scalars}
-    for var in byValue:
-      scalars.setdefault(var.tensor.name(), var.tensor)
-    scalars = sorted(scalars.values(), key=str)
     conditions = self._conditionVariables(cfg)
     # A constant the kernel binds is read in the arrangement it was generated
     # against, which need not be the tensor's own, and only the pool holds it
@@ -1948,6 +2093,8 @@ class InitializerGenerator(object):
               if len(groupSize) == 0:
                 header('return {};'.format(self.SIZE_NAME))
               else:
+                with header.PPIfdef(LOCAL_TABLES):
+                  self._sizes(header, '', tensors, groupSize, static=False)
                 header('return {}[{}({})];'.format(self.SIZE_NAME, self.INDEX_FUN_NAME, ', '.join(args)))
             if len(groupSize) > 0:
               header('template<typename T>')
@@ -2124,9 +2271,12 @@ class InitializerGenerator(object):
 
   def _tensor(self, cpp, name, tensors, groupSize, declarationOnly):
     shape = {group: tensor.shape() for group,tensor in tensors.items()}
-    size = {group: [tensor.memoryLayout().requiredReals()] for group,tensor in tensors.items()}
     self._array(cpp, self._numberType, name + self.SHAPE_NAME, shape, groupSize, declarationOnly)
-    self._array(cpp, self._numberType, name + self.SIZE_NAME, size, groupSize, declarationOnly, alwaysArray=False)
+    self._sizes(cpp, name, tensors, groupSize, declarationOnly)
+
+  def _sizes(self, cpp, name, tensors, groupSize, declarationOnly=False, static=True):
+    size = {group: [tensor.memoryLayout().requiredReals()] for group,tensor in tensors.items()}
+    self._array(cpp, self._numberType, name + self.SIZE_NAME, size, groupSize, declarationOnly, alwaysArray=False, static=static)
 
   def _init(self, cpp, baseName, baseNameWithoutNamespace, name, tensors, declarationOnly):
     groupSize = self._groupSize[baseName]

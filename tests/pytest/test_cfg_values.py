@@ -22,12 +22,29 @@ from yateto import Tensor
 from yateto.ast.cost import BoundingBoxCostEstimator
 from yateto.ast.node import FusedGEMMs
 from yateto.controlflow.graph import Expression, Guard
-from yateto.controlflow.transformer import DetermineLocalInitialization
+from yateto.controlflow.transformer import DetermineLocalInitialization, LivenessAnalysis
 from yateto.generator import Kernel
 from yateto.memory import CSCMemoryLayout, DenseMemoryLayout
 from yateto.type import Datatype
 
 N = 3
+
+
+@pytest.fixture(autouse=True)
+def updates(monkeypatch):
+    """The passes find the live sets anew only where they have replaced something. Each of these
+    updates has to give what an analysis from scratch gives."""
+    update = LivenessAnalysis.update
+    updates = []
+
+    def checked(self, cfg, first, last):
+        updated = [pp.live for pp in update(self, cfg, first, last)]
+        assert updated == [pp.live for pp in LivenessAnalysis().visit(cfg)]
+        updates.append((first, last))
+        return cfg
+
+    monkeypatch.setattr(LivenessAnalysis, 'update', checked)
+    return updates
 
 
 @dataclass

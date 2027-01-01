@@ -4,6 +4,7 @@
 #include "yateto/CopyPolicy.h"
 #include "yateto/Descriptor.h"
 #include "yateto/InitTools.h"
+#include "yateto/KernelOperand.h"
 #include "yateto/LinearAllocator.h"
 #include "yateto/Marker.h"
 #include "yateto/Misc.h"

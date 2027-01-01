@@ -511,10 +511,34 @@ class Contraction(BinOp):
     assert len(spps) == 2
     return _productContractionLoGSparsityPattern(self, *spps)
 
+# fewer points than this do not fill a vector
+MIN_POINTS = 4
+
+def pointwiseIndex(left, right, result):
+  """The index that counts the points where a product is one of many at points,
+  or None.
+
+  It is in both operands and in the result, and comes first in each of them,
+  so a loop over it meets no stride. At each point, one of the operands is a
+  vector or a number: a product of two matrices there has a GEMM of its own,
+  which takes several rows at once.
+  """
+  if min(len(left), len(right), len(result)) == 0:
+    return None
+  index = result[0]
+  if left[0] != index or right[0] != index or result.indexSize(index) < MIN_POINTS:
+    return None
+  rows = (set(left) & set(result)) - set(right)
+  columns = (set(right) & set(result)) - set(left)
+  return None if rows and columns else index
+
 class LoopOverGEMM(BinOp):
-  def __init__(self, indices, aTerm, bTerm, m, n, k):
+  def __init__(self, indices, aTerm, bTerm, m, n, k, pointwise=False):
+    """`pointwise`: a product at points (see pointwiseIndex) becomes loops over
+    the points (codegen.log.Pointwise), so it needs no GEMM."""
     super().__init__(aTerm, bTerm)
     self.indices = indices
+    self._pointwise = pointwise and pointwiseIndex(aTerm.indices, bTerm.indices, indices) is not None
     self._m = m
     self._n = n
     self._k = k
@@ -551,7 +575,13 @@ class LoopOverGEMM(BinOp):
     assert len(spps) == 2
     return _productContractionLoGSparsityPattern(self, *spps)
 
+  def pointwise(self):
+    return self._pointwise
+
   def cost(self):
+    if self._pointwise:
+      # neither a stride nor a transpose, whatever the order of the others
+      return LoGCost(0, 0, 0, len(self._m) + len(self._n) + len(self._k))
     A = self.leftTerm().indices
     B = self.rightTerm().indices
     AstrideOne = (A.find(self._m[0]) == 0) if not self._transA else (A.find(self._k[0]) == 0)

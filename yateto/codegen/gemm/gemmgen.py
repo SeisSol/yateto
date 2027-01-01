@@ -333,6 +333,17 @@ class GemmGen(object):
 
     return flops
 
+def _isSameInterpreter(a, b):
+  """Whether two paths name one interpreter in one environment.
+
+  An interpreter has several names in its directory: the script of PSpaMM may
+  ask for python3 where CMake has found python3.12. The directory has to be the
+  same, though, since a virtual environment links to the interpreter it was
+  made from, and is an environment of its own.
+  """
+  directories = {os.path.realpath(os.path.dirname(os.path.abspath(path))) for path in (a, b)}
+  return len(directories) == 1 and os.path.realpath(a) == os.path.realpath(b)
+
 @functools.lru_cache(maxsize=None)
 def _pspammInProcess(cmd):
   """Runs the command line of PSpaMM in this process, if the program `cmd`
@@ -358,9 +369,7 @@ def _pspammInProcess(cmd):
   interpreter = shebang[2:].decode(errors='replace').split()
   if len(interpreter) == 2 and os.path.basename(interpreter[0]) == 'env':
     interpreter = [shutil.which(interpreter[1]) or interpreter[1]]
-  # The path as written, not the binary it names: a virtual environment links
-  # to the interpreter it was made from, and is an environment of its own.
-  if len(interpreter) != 1 or os.path.abspath(interpreter[0]) != os.path.abspath(sys.executable):
+  if len(interpreter) != 1 or not _isSameInterpreter(interpreter[0], sys.executable):
     return None
   try:
     import pypspamm.cli

@@ -211,3 +211,9 @@ class TestLiveSet:
         a, b, _ = abc
         live = LiveSet({a: Guard.literal(b, polarity=True)})
         assert (a, Guard.literal(b, polarity=False)) not in live
+
+    def test_sets_differ_by_their_guards(self, abc):
+        a, b, _ = abc
+        assert LiveSet({a: Guard.literal(b)}) == LiveSet({a: Guard.literal(b)})
+        assert LiveSet({a: Guard.literal(b)}) != LiveSet({a: Guard.always()})
+        assert LiveSet({a: Guard.always()}) != LiveSet({a: Guard.always(), b: Guard.always()})

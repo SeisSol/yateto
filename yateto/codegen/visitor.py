@@ -7,16 +7,16 @@ from functools import reduce
 from io import StringIO
 from ..memory import DenseMemoryLayout, PreparedImage
 from .. import aspp
-from ..controlflow.visitor import DerivedScalarsList, ScalarsSet, SortedGlobalsList, SortedPrefetchList
-from ..controlflow.transformer import DetermineLocalInitialization
-from ..controlflow.graph import Guard
-from ..controlflow.graph import Variable
+from ..guard import Guard
+from .. import ir
 from .arrangement import Arrangement, layoutTag
 from .code import Block, Cpp
 from .conditional import ConditionalCount, conditionNames
 from .factory import *
 from .flops import FlopCount
-from .common import BatchedOperationsAux, KernelAttributes
+from .lowering import lower as lowerStatements
+from . import signature
+from .common import BatchedOperationsAux, KernelAttributes, TensorDescription
 from ..type import AddressingMode, Scalar, Tensor, Datatype, elementAddressing
 
 import numpy as np
@@ -95,20 +95,14 @@ class KernelGenerator(object):
   def deduce_single_scalar(self, scalar):
     return 1.0 if scalar is None else scalar
 
-  def deduce_scalar_list(self, action):
-    return [self.deduce_single_scalar(scalar) for scalar in action.scalar]
-
   def deduce_scalar(self, action):
-    if isinstance(action.scalar, list):
-      return self.deduce_scalar_list(action)
-    else:
-      return self.deduce_single_scalar(action.scalar)
+    return self.deduce_single_scalar(action.scalar)
 
   def _scalarName(self, scalar):
     """What the generated code calls a scalar that the caller sets."""
     return scalar.name()
 
-  def _generateScalarPrologue(self, cpp, cfg):
+  def _generateScalarPrologue(self, cpp, region):
     """Compute every scalar-only expression up front.
 
     They read nothing the kernel produces, so hoisting them here means they are
@@ -116,49 +110,102 @@ class KernelGenerator(object):
     statement. A guarded statement gets its factor computed regardless of the
     guard, which only matters for an expression that can trap.
     """
-    for scalar in DerivedScalarsList().visit(cfg):
+    for scalar in signature.derivedScalars(region):
       datatype = scalar.getDatatype(self._arch)
       value = scalar.expression.ccode(self._arch, self._scalarName)
       cpp(f'{datatype.ctype()} const {scalar.name()} = {value};')
 
-  def generate(self, cpp, cfg, factory,  routineCache, gemm_cfg, guardedFlops=None):
-    """`guardedFlops`: a ConditionalCount that receives the FLOPs which the
-    factory reports for the single operations."""
-    hwFlops = FlopCount()
+  def build(self, cfg, factory, routineCache, gemm_cfg):
+    """The kernel as one region, stated over tensors.
+
+    Every statement of the control-flow graph goes into the same region, so
+    what stands next to what is a question the region can answer -- and so is
+    what the kernel needs from whoever calls it. Nothing is written yet.
+    """
+    region = ir.Region()
+    for action in cfg:
+      scalar = self.deduce_scalar(action)
+      prefetchName = '{}.{}'.format(self.PREFETCHVAR_NAME, action.prefetch.name()) if action.prefetch is not None else None
+      region.extend(factory.create(action, action.result, action.operands, action.condition, action.add, scalar, prefetchName, routineCache, gemm_cfg))
+    return ir.mergeGuards(region)
+
+  def emit(self, cpp, region, factory, routineCache, gemm_cfg, guardedFlops=None):
+    """The region, improved and written out once.
+
+    It is lowered and improved before anything is written, which is also what
+    decides how much storage the kernel needs: a buffer the passes leave
+    nothing reading is not declared at all.
+
+    `guardedFlops`: a ConditionalCount that receives the FLOPs of the region
+    by the guards they are under.
+    """
+    statements = ir.dump(region) if self.trace else None
+    factory.chain(region, gemm_cfg)
+    lowerStatements(region, gemm_cfg)
+    if factory.optimizes():
+      ir.fuseLoops(region)
+      ir.scalarize(region)
+    if self.trace:
+      self._writeTrace(cpp, statements, ir.dump(region))
+    datatypes = {name: buffer.datatype
+                 for name, buffer in ir.buffers(region).items()}
+
     # temporary memory required (per element in case of gpu)
     # NOTE: it is required to know in case if the memory is allocated on the heap
     #       an provided by the user
     required_tmp_mem = 0
-    cfg = DetermineLocalInitialization().visit(cfg)
-    self._generateScalarPrologue(cpp, cfg)
     if factory.allocateTemporary():
-      localPtrs = set()
-      for pp in cfg:
-        localPtrs.update(pp.bufferMap.keys())
-      for localPtr in sorted(localPtrs, key=str):
-        cpp(f'{localPtr.datatype.ctype()}* {localPtr};')
-    for pp in cfg:
-      if factory.allocateTemporary():
-        for buf, size in pp.initBuffer.items():
-          required_tmp_mem += size
-          bufname = self._bufferName(buf)
-          # NOTE: size is in bytes here, hence the untyped (int8_t) buffer
-          factory.temporary(bufname, size, None)
-        for local, buf in pp.bufferMap.items():
-          # buffers are untyped storage; each pointer is cast to its own type
-          cpp(f'{local} = reinterpret_cast<{local.datatype.ctype()}*>({self._bufferName(buf)});')
-      action = pp.action
-      if action:
-        scalar = self.deduce_scalar(action)
-        if action.isRHSExpression():
-          prefetchName = '{}.{}'.format(self.PREFETCHVAR_NAME, action.term.node.prefetch.name()) if action.term.node.prefetch is not None else None
-          flops = factory.create(action.term.node, action.result, action.term.variableList(), action.condition, action.add, scalar, prefetchName, routineCache, gemm_cfg)
-        else:
-          flops = factory.assign(action.result, action.term, action.condition, action.add, scalar, routineCache, gemm_cfg)
-        hwFlops += flops
-        if guardedFlops is not None:
-          guardedFlops.add([action.getGuard()], flops)
+      shares, sizes = ir.assign(region)
+      for name in sorted(shares):
+        cpp(f'{datatypes[name].ctype()}* {name};')
+      for share in sorted(sizes):
+        required_tmp_mem += sizes[share]
+        # NOTE: size is in bytes here, hence the untyped (int8_t) buffer
+        factory.temporary(self._bufferName(share), sizes[share], None)
+      for name in sorted(shares):
+        # buffers are untyped storage; each pointer is cast to its own type
+        cpp(f'{name} = reinterpret_cast<{datatypes[name].ctype()}*>'
+            f'({self._bufferName(shares[name])});')
+
+    ir.CppEmitter(cpp, routineCache).emit(region)
+
+    # after the emission, as a backend that writes its statement itself says
+    # what it issued when it does
+    hwFlops = FlopCount()
+    for op in region:
+      flops = ir.countFlops(ir.Region([op]))
+      hwFlops += flops
+      if guardedFlops is not None:
+        guardedFlops.add([op.condition if isinstance(op, ir.If) else Guard.always()], flops)
     return hwFlops, required_tmp_mem
+
+  #: Whether to write down what a kernel is made of, beside what it is
+  #: written from. Off unless asked for: it is there to be read while
+  #: following something through, and it is several times the size of the code
+  #: it describes.
+  trace = False
+
+  @staticmethod
+  def _writeTrace(cpp, statements, lowered):
+    """Write down what the kernel is made of, beside what it is written from.
+
+    A generated kernel says what it does and not what it came from, and the
+    two are several passes apart: a statement stated over tensors becomes
+    loops, loops standing next to each other are fused, what one of them
+    computes is read back rather than stored. Both are put here so a line of
+    the code below can be traced to the statement it came from.
+    """
+    for what, lines in (('statements', statements), ('lowered to', lowered)):
+      if not lines:
+        continue
+      cpp(f'// {what}:')
+      for line in lines:
+        cpp(f'//   {line}')
+
+  def generate(self, cpp, cfg, factory, routineCache, gemm_cfg, guardedFlops=None):
+    region = self.build(cfg, factory, routineCache, gemm_cfg)
+    self._generateScalarPrologue(cpp, region)
+    return self.emit(cpp, region, factory, routineCache, gemm_cfg, guardedFlops)
 
 class OptimizedKernelGenerator(KernelGenerator):
   NAMESPACE = 'kernel'
@@ -291,10 +338,12 @@ class OptimizedKernelGenerator(KernelGenerator):
         tensors[base_name] = {group}
 
   def generateKernelOutline(self, nonZeroFlops, cfg, gemm_cfg, target, attrs=None, guardedFlops=None):
-    # NOTE: sorted, because these become the kernel's scalar members and a set
-    #       enumerates in an order PYTHONHASHSEED varies between runs.
-    scalarsP = sorted(ScalarsSet().visit(cfg), key=str)
-    variables = SortedGlobalsList().visit(cfg)
+    """What the kernel costs and what it needs, and the function itself.
+
+    The region is built first and the interface is read off it, so what the
+    kernel asks its caller for is what its statements name -- and a statement
+    that stands nowhere, because it can never run, asks for nothing.
+    """
     tensors = collections.OrderedDict()
     writable = dict()
     is_compute_constant_tensors = dict()
@@ -309,8 +358,6 @@ class OptimizedKernelGenerator(KernelGenerator):
     # Whether this kernel reads its operands as the device holds them.
     device = self._deviceLayouts(target)
 
-    # The body first: which immediate operands a generator could not take, and
-    # so reads from memory after all, is only known once it has been asked.
     functionIO = StringIO()
     function = ''
     issuedFlops = ConditionalCount()
@@ -318,7 +365,18 @@ class OptimizedKernelGenerator(KernelGenerator):
       attrs = attrs if attrs is not None else KernelAttributes()
       factory = self._routine_factories[target](fcpp, self._arch, target, attrs,
                                                 self._dataCache)
-      hwFlops, tmp_memory = super().generate(fcpp, cfg, factory, self._routineCache, gemm_cfg, issuedFlops)
+      region = self.build(cfg, factory, self._routineCache, gemm_cfg)
+      # Before the statements are lowered, and once every generator has been
+      # asked which immediate operands it cannot take (`factory.inMemory`).
+      # NOTE: sorted, because these become the kernel's scalar members and a set
+      #       enumerates in an order PYTHONHASHSEED varies between runs.
+      scalarsP = sorted(signature.scalars(region), key=str)
+      operands = signature.globals(region)
+      prefetchTensors = signature.prefetch(region)
+
+      self._generateScalarPrologue(fcpp, region)
+      hwFlops, tmp_memory = self.emit(fcpp, region, factory, self._routineCache,
+                                      gemm_cfg, issuedFlops)
       factory.post_generate(self._routineCache)
       factory.freeTmp()
       factory.reset_stream()
@@ -326,7 +384,7 @@ class OptimizedKernelGenerator(KernelGenerator):
       function = functionIO.getvalue()
     inMemory = factory.inMemory
 
-    # A by-value operand is a scalar wherever it turns up (ScalarsSet), not
+    # A by-value operand is a scalar wherever it turns up (signature.scalars), not
     # only in the scaling slot of an action: a kernel that uses one both ways
     # would otherwise declare the name twice -- once by value and once as a
     # pointer -- and not compile.
@@ -336,41 +394,41 @@ class OptimizedKernelGenerator(KernelGenerator):
     # initializer namespace, where it describes a tensor rather than an
     # argument -- unless one of the generators here read it from memory, in
     # which case it is a constant member like any other.
-    variables = [var for var in variables
-                 if not var.tensor.isPassedByValue()
-                 and (var.tensor.isPassedAsArgument()
-                      or var.tensor.nameWithNamespace() in inMemory)]
+    operands = [operand for operand in operands
+                if not operand.tensor.isPassedByValue()
+                and (operand.tensor.isPassedAsArgument()
+                     or operand.tensor.nameWithNamespace() in inMemory)]
     for scalar in scalarsP:
       self.KernelOutline._addTensor(scalar, scalars)
       datatype[scalar.baseNameWithNamespace()] = scalar.getDatatype(self._arch)
-    for var in variables:
-      self.KernelOutline._addTensor(var.tensor, tensors)
-      bn = var.tensor.baseNameWithNamespace()
+    for operand in operands:
+      self.KernelOutline._addTensor(operand.tensor, tensors)
+      bn = operand.tensor.baseNameWithNamespace()
 
-      datatype[bn] = var.datatype
+      datatype[bn] = operand.datatype
 
       if bn in writable:
-        if var.writable:
+        if operand.writable:
           writable[bn] = True
       else:
-        writable[bn] = var.writable
+        writable[bn] = operand.writable
 
-      is_compute_constant_tensors[bn] = var.tensor.is_compute_constant()
+      is_compute_constant_tensors[bn] = operand.tensor.is_compute_constant()
 
       # Noted per member. The family is what is arranged, so the layouts are
       # put together into one once every operand has been seen.
-      members.setdefault(bn, collections.OrderedDict())[var.tensor.group()] = \
-        var.tensor.layoutFor(device)
-      addressing.setdefault(bn, collections.OrderedDict())[var.tensor.group()] = \
-        var.tensor.addressing
+      members.setdefault(bn, collections.OrderedDict())[operand.tensor.group()] = \
+        operand.tensor.layoutFor(device)
+      addressing.setdefault(bn, collections.OrderedDict())[operand.tensor.group()] = \
+        operand.tensor.addressing
 
-      nm = var.tensor.nameWithNamespace()
+      nm = operand.tensor.nameWithNamespace()
 
-      size = var.tensor.layoutFor(device).storage().requiredReals() * self._arch.bytesPerReal
-      if var.tensor.is_compute_constant():
+      size = operand.tensor.layoutFor(device).storage().requiredReals() * self._arch.bytesPerReal
+      if operand.tensor.is_compute_constant():
         inConstTensors[nm] = size
       else:
-        if var.writable:
+        if operand.writable:
           outTensors[nm] = size
         else:
           inTensors[nm] = size
@@ -388,7 +446,6 @@ class OptimizedKernelGenerator(KernelGenerator):
                if baseName in self._families else Arrangement(byGroup)
                for baseName, byGroup in members.items()}
 
-    prefetchTensors = SortedPrefetchList().visit(cfg)
     prefetch = collections.OrderedDict()
     for tensor in prefetchTensors:
       self.KernelOutline._addTensor(tensor, prefetch)
@@ -476,12 +533,11 @@ class OptimizedKernelGenerator(KernelGenerator):
     # an operand is moved where one of the statements that use it runs, and a
     # condition is read wherever a statement asks for it
     users = collections.defaultdict(list)
-    for pp in cfg:
-      if pp.action is not None:
-        for var in pp.action.result.variables() | pp.action.variables():
-          users[var].append(pp.action.getGuard())
-        for var in pp.action.guardVariables():
-          users[var].append(Guard.always())
+    for action in cfg:
+      for var in action.result.variables() | action.variables():
+        users[var].append(action.getGuard())
+      for var in action.guardVariables():
+        users[var].append(Guard.always())
     guards = {var.tensor.nameWithNamespace(): guards for var, guards in users.items() if var.isGlobal()}
     def moved(tensors):
       count = ConditionalCount()
@@ -1267,14 +1323,6 @@ class UnitTestGenerator(KernelGenerator):
     # the test holds every member of a family in a variable of its own
     return self._tensorNameS(scalar)
 
-  def deduce_single_scalar(self, scalar):
-    if scalar is None:
-      return 1.0
-    elif isinstance(scalar, Tensor):
-      return self._tensorNameS(scalar)
-    else:
-      return scalar
-
   @classmethod
   def _tensorName(cls, var):
     if var.isLocal():
@@ -1365,7 +1413,7 @@ class UnitTestGenerator(KernelGenerator):
   def _emitUnpack(self, cpp, var, packedName, denseName, viewName):
     """Copies a tensor out of the layout the kernel stores it in into a dense
     buffer, through the view the initializer generates for it."""
-    shape = var.memoryLayout().shape()
+    shape = var.memoryLayout.shape()
     cpp('{supportNS}::DenseTensorView<{dim},{datatype},{arch.uintTypename}> {viewName}({denseName}, {{{shape}}}, {{{start}}}, {{{stop}}});'.format(
         supportNS = SUPPORT_LIBRARY_NAMESPACE,
         dim=len(shape),
@@ -1374,8 +1422,8 @@ class UnitTestGenerator(KernelGenerator):
         denseName=denseName,
         viewName=viewName,
         shape=', '.join([str(s) for s in shape]),
-        start=', '.join([str(s.start) for s in var.memoryLayout().bbox()]),
-        stop=', '.join([str(s.stop) for s in var.memoryLayout().bbox()])
+        start=', '.join([str(s.start) for s in var.memoryLayout.bbox()]),
+        stop=', '.join([str(s.stop) for s in var.memoryLayout.bbox()])
       )
     )
     prefix = '{}::'.format(var.tensor.namespace) if var.tensor.namespace else ''
@@ -1412,11 +1460,8 @@ class UnitTestGenerator(KernelGenerator):
     what gets filled, so it is what is enumerated.
     """
     seen = {}
-    for pp in cfg:
-      action = pp.action
-      if action is None:
-        continue
-      guard = Guard.coerce(action.condition)
+    for action in cfg:
+      guard = action.getGuard()
       if guard.isAlways() or guard.isNever():
         continue
       for var in guard.variables():
@@ -1477,8 +1522,13 @@ class UnitTestGenerator(KernelGenerator):
 
     use_flags = device_test and attrs is not None and attrs.flags
 
-    scalars = sorted(ScalarsSet().visit(cfg), key=str)
-    variables = SortedGlobalsList().visit(cfg)
+    # The reference implementation is built before it is written, and what it
+    # fills and hands over is read off it -- so the test names what the kernel
+    # names, statement for statement.
+    factory = UnitTestFactory(cpp, self._arch, self._name, testFramework, self._scalarName)
+    region = self.build(cfg, factory, None, gemm_cfg)
+    scalars = sorted(signature.scalars(region), key=str)
+    variables = signature.globals(region)
     # A by-value operand is a scalar wherever it turns up, as it is in the
     # kernel's signature: the kernel takes its value, and there is no buffer,
     # no init view and no device copy of it. The reference reads it through a
@@ -1522,8 +1572,6 @@ class UnitTestGenerator(KernelGenerator):
       loop = cpp.For(f'int {self.CASE_VAR} = 0; {self.CASE_VAR} < {cases}; ++{self.CASE_VAR}') \
              if cases > 1 else contextlib.nullcontext()
       with loop:
-       factory = UnitTestFactory(cpp, self._arch, self._name, testFramework)
-
        conditionBit = {str(var): i for i, var in enumerate(conditions)}
        for i,scalar in enumerate(scalars):
          bit = conditionBit.get(scalar.name())
@@ -1538,7 +1586,7 @@ class UnitTestGenerator(KernelGenerator):
          factory.tensor(var.tensor, self._tensorName(var),
                         caseVar=self.CASE_VAR if (bit is not None and cases > 1) else None,
                         caseBit=bit)
-         factory.temporary(self._name(var), var.memoryLayout().requiredReals(), var.datatype, iniZero=True)
+         factory.temporary(self._name(var), var.memoryLayout.requiredReals(), var.datatype, iniZero=True)
          self._emitUnpack(cpp, var, self._tensorName(var), self._name(var),
                           self._viewName(var))
          cpp.emptyline()
@@ -1649,7 +1697,7 @@ class UnitTestGenerator(KernelGenerator):
            element = self._element(var)
            if element is None:
              continue
-           for parameter, value in (('stride', var.memoryLayout().requiredReals()), ('slot', 0)):
+           for parameter, value in (('stride', var.memoryLayout.requiredReals()), ('slot', 0)):
              if element.isRuntime(parameter):
                cpp('{}.{}{} = {};'.format(self.KERNEL_VAR,
                                           BatchedOperationsAux.parameterName(parameter, var.tensor.baseNameWithNamespace()),
@@ -1680,13 +1728,14 @@ class UnitTestGenerator(KernelGenerator):
          stream_delete(self.STREAM)
          cpp.emptyline()
 
-       super().generate(cpp, cfg, factory, None, gemm_cfg)
+       self._generateScalarPrologue(cpp, region)
+       self.emit(cpp, region, factory, None, gemm_cfg)
 
        for var in variables:
          if var.writable:
            layout = var.tensor.memoryLayout()
            if isinstance(layout, DenseMemoryLayout):
-             factory.compare(var, Variable(self._tensorName(var), False, layout, datatype=var.datatype))
+             factory.compare(var, TensorDescription(self._tensorName(var), layout, None, datatype=var.datatype))
            else:
              # A tensor the kernel stores packed has no address for the entries
              # its pattern leaves out, so the comparison cannot walk it the way
@@ -1695,10 +1744,10 @@ class UnitTestGenerator(KernelGenerator):
              # against dense -- which also checks that the entries outside the
              # pattern are the zeros the reference computes for them.
              unpacked = self._cmpName(var)
-             factory.temporary(unpacked, var.memoryLayout().requiredReals(), var.datatype, iniZero=True)
+             factory.temporary(unpacked, var.memoryLayout.requiredReals(), var.datatype, iniZero=True)
              self._emitUnpack(cpp, var, self._tensorName(var), unpacked,
                               self._cmpViewName(var))
-             factory.compare(var, Variable(unpacked, False, var.memoryLayout(), datatype=var.datatype))
+             factory.compare(var, TensorDescription(unpacked, var.memoryLayout, None, datatype=var.datatype))
 
        factory.freeTmp()
 

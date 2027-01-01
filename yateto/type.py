@@ -910,9 +910,10 @@ class Tensor(IdentifiedType):
         return 'different sparsity patterns'
     if not self._sameValues(other):
       return 'different values'
-    if type(self._memoryLayout) is not type(other._memoryLayout) \
-       or not self._memoryLayout == other._memoryLayout:
-      return f'the memory layouts {self._memoryLayout} and {other._memoryLayout}'
+    for device in (False, True):
+      mine, others = self.layoutFor(device), other.layoutFor(device)
+      if type(mine) is not type(others) or not mine == others:
+        return f'the memory layouts {mine} and {others}{" on the device" if device else ""}'
     return None
 
   def _sameValues(self, other):

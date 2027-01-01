@@ -169,7 +169,8 @@ class BoundingBox(object):
     if len(self) == 0:
       return True
     if isinstance(entry[0], Range):
-      return all(e in self[i] for i,e in enumerate(entry))
+      # a box without entries has none outside of this one, wherever it stands
+      return any(e.size() <= 0 for e in entry) or all(e in self[i] for i,e in enumerate(entry))
     return all(e >= self[i].start and e <= self[i].stop for i,e in enumerate(entry))
 
   def __getitem__(self, key):

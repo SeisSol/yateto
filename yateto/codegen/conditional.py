@@ -1,6 +1,6 @@
 import collections
 
-from ..controlflow.graph import Guard
+from ..guard import Guard
 
 
 class ConditionalCount(object):

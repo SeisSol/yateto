@@ -563,15 +563,17 @@ class TestRefusals:
     @pytest.mark.parametrize('fused', [False, True])
     @pytest.mark.parametrize('addressing', [indexed(), strided(stride=80),
                                             indexedPointer(slots=4, slot=1)], ids=str)
-    def test_a_tinytc_kernel_names_the_operand(self, fused, addressing):
+    def test_a_tinytc_kernel_names_the_operand(self, fused, addressing, monkeypatch):
         """Through the whole path: the GEMM and the fused-GEMM generators of a
         device kernel yateto writes itself."""
+        from yateto.codegen.fused_gemms import chain
+        monkeypatch.setattr(chain, 'available', lambda *args: fused)
         arch = useArchitectureIdentifiedBy('dhsw', 'dpvc', 'oneapi')
         A = Tensor('A', (8, 8), addressing=addressing)
         B, C = Tensor('B', (8, 8)), Tensor('C', (8, 8))
         kernel = Kernel('k', C['ij'] <= A['ik'] * B['kj'], target='gpu')
         kernel.prepareUntilUnitTest(arch)
-        kernel.prepareUntilCodeGen(BoundingBoxCostEstimator, fused, True)
+        kernel.prepareUntilCodeGen(BoundingBoxCostEstimator, productsAsGemms=True)
         with pytest.raises(NotImplementedError, match='tinytc cannot read A'):
             OptimizedKernelGenerator(arch, RoutineCache(), DataCache(), {}).generateKernelOutline(
                 kernel.nonZeroFlops, kernel.cfg, GeneratorCollection([tinytc(arch)]), 'gpu')
@@ -592,7 +594,7 @@ class TestRefusals:
         B, C = Tensor('B', (8, 8)), Tensor('C', (8, 8))
         kernel = Kernel('k', C['ij'] <= A['ik'] * B['kj'], target='gpu')
         kernel.prepareUntilUnitTest(arch)
-        kernel.prepareUntilCodeGen(BoundingBoxCostEstimator, False, True)
+        kernel.prepareUntilCodeGen(BoundingBoxCostEstimator, productsAsGemms=True)
         with pytest.raises(ValueError, match=r'cannot read an operand addressed as .* \(A\)'):
             OptimizedKernelGenerator(arch, RoutineCache(), DataCache(), {}).generateKernelOutline(
                 kernel.nonZeroFlops, kernel.cfg, GeneratorCollection([GemmForge(arch)]), 'gpu')

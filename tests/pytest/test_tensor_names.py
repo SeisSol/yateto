@@ -85,6 +85,13 @@ def test_two_tensors_of_one_name_are_an_error(generate, second, conflict):
     assert '(in the kernel first and in the kernel second)' in str(error.value)
 
 
+def test_so_are_two_layouts_on_the_device(generate):
+    first, second = (Tensor('A', (2, 2), spp=dict(VALUES)) for _ in range(2))
+    second.setDeviceLayout(CSCMemoryLayout.fromSpp(second.spp()))
+    with pytest.raises(ValueError, match='with the memory layouts .* on the device'):
+        generate({'first': product('1', first), 'second': product('2', second)})
+
+
 def test_so_are_two_data_types(generate):
     result, single = (Tensor(name, (2, 2), datatype=Datatype.F32) for name in ('R2', 'A'))
     with pytest.raises(ValueError, match='with the data types f64 and f32'):

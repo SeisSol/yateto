@@ -17,7 +17,10 @@ import pytest
 
 from yateto import Generator, GeneratorCollection, Scalar, Tensor, simpleParameterSpace
 from yateto.arch import useArchitectureIdentifiedBy
-from yateto.codegen.factory import ExportGenerator
+from yateto import ir
+from yateto.codegen.factory import ExportedStatement, ExportFactory, ExportGenerator
+from yateto.codegen.lowering import lower
+from yateto.guard import Guard
 from yateto.type import Datatype
 
 import yateto.functions as yf
@@ -61,6 +64,22 @@ def export(statements, target='gpu'):
     return collector['it']
 
 
+def emitted(statements, target='gpu'):
+    """The generated kernel source for statements handed to an exporter."""
+    arch = useArchitectureIdentifiedBy('dhsw', 'dsm_86', 'cuda')
+
+    def make(a, attrs=None):
+        return Collector(a, attrs)
+
+    generator = Generator(arch)
+    for i, statement in enumerate(statements):
+        generator.add(f'k{i}', statement, target=target)
+    with tempfile.TemporaryDirectory() as out:
+        generator.generate(out, gemm_cfg=GeneratorCollection([]),
+                           routine_exporters={target: make})
+        return (pathlib.Path(out) / 'kernel.cpp').read_text()
+
+
 @pytest.fixture
 def tensors():
     return {
@@ -97,6 +116,21 @@ class TestExporterRegistration:
         reductions = [op for op in collector.operations if op['type'] == 'reduction']
         assert reductions
         assert all(op['optype'] == 'Add' for op in reductions)
+
+    def test_a_reduction_states_how_far_its_operand_goes(self, tensors):
+        # only the first two rows of C hold anything: a fold that looks at the
+        # storage alone does not learn that the others are zero
+        spp = np.zeros((N, N + 1), dtype=bool)
+        spp[:2, :] = True
+        C = Tensor('C', (N, N + 1), spp=spp)
+        collector = export([tensors['scalar'][''] <= yf.max(C['ij'], 'ij')])
+        reductions = [op for op in collector.operations if op['type'] == 'reduction']
+        assert reductions
+        sizes = {'i': N, 'j': N + 1}
+        for op in reductions:
+            assert op['extents'] == [sizes[index] for index in op['args'][0]['indices']]
+        first = [op for op in reductions if len(op['args'][0]['indices']) == 2]
+        assert first, 'one of the folds reads C itself'
 
 
 class TestRankZeroTensors:
@@ -176,9 +210,11 @@ class TestExportedGuards:
         factory = ExportFactory.__new__(ExportFactory)
         factory.operations = []
         assert factory._handleCondition(Guard.never()) is None
-        factory._emit({'condition': factory._handleCondition(Guard.never())})
+        factory._emit({'condition': factory._handleCondition(Guard.never())},
+                      Guard.never(), None)
         assert factory.operations == []
-        factory._emit({'condition': factory._handleCondition(Guard.always())})
+        factory._emit({'condition': factory._handleCondition(Guard.always())},
+                      Guard.always(), None)
         assert len(factory.operations) == 1
 
     def test_a_rewritten_condition_gets_a_new_version(self, tensors):
@@ -1190,32 +1226,6 @@ class TestStorageCoversItsBox:
             assert all(end <= extent for end, extent in zip(ends, storage['shape'])), t['name']
 
 
-class TestAssignmentsToWindows:
-    """What an assignment to a window defines is the box of its result.
-
-    An assignment defines the whole of what it assigns to, with zeros where the
-    value has no entries. For a tensor, an exporter knows how far that is. A
-    window it knows by the box of the result alone, so the box has to name the
-    window, also where the passes over the control flow have put the value
-    there in place of a temporary that reached less.
-    """
-
-    @pytest.mark.parametrize('value', [
-        lambda P: Scalar('s') * P['ij'],
-        lambda P: -P['ij'],
-        lambda P: P['ij'] + P['ij'],
-    ], ids=['scaled', 'negated', 'sum'])
-    def test_the_box_names_the_window(self, tensors, value):
-        t = tensors
-        P = Tensor('P', (N, 1), spp={(1, 0): True})
-        collector = export([t['out']['ij'].subslice('j', 2, 3) <= value(P)])
-        first = collector.operations[0]
-        assert first['linear']['add'] is False
-        assert first['result']['name'] == 'out' and first['result']['sliced']
-        assert first['result']['bbox'] == [[0, 0], [N, 1]]
-        assert first['args'][0]['bbox'] == [[1, 0], [2, 1]]
-
-
 class TestAssignmentsClearWhatTheyLeave:
     """An assignment to an argument clears the rest of it, as the host does.
 
@@ -1417,3 +1427,76 @@ class TestAssignmentsClearWhatTheyLeave:
         Q = self.partial('Q', rows=slice(0, 2), cols=slice(0, 2))
         with pytest.raises(NotImplementedError, match='sparse storage'):
             export([out['ij'] <= P['ik'] * Q['kj']])
+
+
+class TestAssignmentsToWindows:
+    """What an assignment to a window defines is the box of its result.
+
+    An assignment defines the whole of what it assigns to, with zeros where the
+    value has no entries. For a tensor, an exporter knows how far that is. A
+    window it knows by the box of the result alone, so the box has to name the
+    window, also where the passes over the control flow have put the value
+    there in place of a temporary that reached less.
+    """
+
+    @pytest.mark.parametrize('value', [
+        lambda P: Scalar('s') * P['ij'],
+        lambda P: -P['ij'],
+        lambda P: P['ij'] + P['ij'],
+    ], ids=['scaled', 'negated', 'sum'])
+    def test_the_box_names_the_window(self, tensors, value):
+        t = tensors
+        P = Tensor('P', (N, 1), spp={(1, 0): True})
+        collector = export([t['out']['ij'].subslice('j', 2, 3) <= value(P)])
+        first = collector.operations[0]
+        assert first['linear']['add'] is False
+        assert first['result']['name'] == 'out' and first['result']['sliced']
+        assert first['result']['bbox'] == [[0, 0], [N, 1]]
+        assert first['args'][0]['bbox'] == [[1, 0], [2, 1]]
+
+
+class TestExportedRegion:
+    """A statement the exporter takes away still stands in the kernel's region.
+
+    That is what lets the kernel be asked what it touches: the exporter writes
+    the statement into its own output, but which tensors the statement names,
+    and under which guard it runs, are questions about this kernel.
+    """
+
+    @staticmethod
+    def _factory():
+        factory = ExportFactory.__new__(ExportFactory)
+        factory.operations = []
+        factory._target = 'gpu'
+        return factory
+
+    def test_a_statement_stands_in_the_region(self):
+        statement = ir.TensorOp(None, [])
+        region = self._factory()._emit({'condition': []}, Guard.always(), statement)
+        assert list(region) == [statement]
+
+    def test_a_guarded_statement_stands_under_its_guard(self):
+        statement = ir.TensorOp(None, [])
+        guard = Guard.literal('flag')
+        region = self._factory()._emit({'condition': [{}]}, guard, statement)
+        guarded, = region
+        assert isinstance(guarded, ir.If)
+        assert guarded.condition == guard
+        assert list(guarded.region) == [statement]
+
+    def test_one_that_can_never_run_stands_nowhere(self):
+        statement = ir.TensorOp(None, [])
+        region = self._factory()._emit({'condition': None}, Guard.never(), statement)
+        assert len(region) == 0
+
+    def test_what_the_exporter_takes_away_leaves_nothing_behind(self):
+        region = ir.Region([ir.TensorOp(None, [], generator=ExportedStatement)])
+        lower(region, None)
+        assert len(region) == 0
+
+    def test_a_guard_around_nothing_is_not_written(self, tensors):
+        """The statement is gone by the time the region is emitted, so what is
+        left is a test with nothing behind it, and nothing to test for."""
+        source = emitted([yf.assignIf(tensors['flag'][''], tensors['out']['ij'],
+                                      yf.sqrt(tensors['A']['ij']))])
+        assert 'if (' not in source

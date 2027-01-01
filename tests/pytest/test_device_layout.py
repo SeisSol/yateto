@@ -213,7 +213,7 @@ class TestTheKernels:
     assert sizes == [str(24 * 9)]
     # and the host kernel addresses the host's columns
     cpu = files['kernel.cpp'].split('void kernel::cpuCopy::execute()')[1].split('void kernel::')[0]
-    assert '24*_b' in cpu and '20*_b' not in cpu
+    assert '24*_p' in cpu and '20*_p' not in cpu
 
   def test_the_kernel_says_how_many_bytes_it_reads_as_it_reads_them(self, tmp_path, tensors):
     Q, R = tensors
@@ -302,7 +302,7 @@ class TestTheOptimization:
     for deviceLayouts, expected in ((True, narrow), (False, Q.memoryLayout())):
       kernel = Kernel('k', R['kp'] <= Q['kp'], target='gpu')
       kernel.prepareUntilUnitTest(_arch())
-      kernel.prepareUntilCodeGen(BoundingBoxCostEstimator, False, deviceLayouts=deviceLayouts)
+      kernel.prepareUntilCodeGen(BoundingBoxCostEstimator, deviceLayouts=deviceLayouts)
       assert kernel.ast[0][1].memoryLayout() is expected
 
   def test_the_flag_survives_a_copy(self, tensors):

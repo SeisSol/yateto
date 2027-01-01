@@ -2,8 +2,11 @@ import collections
 from .. import aspp
 from .. import ops
 from ..ast.visitor import Visitor
-from ..type import AddressingMode, Tensor, DerivedScalar
+from ..type import Tensor, DerivedScalar
 from .graph import *
+from ..description import IndexedTensorDescription
+from ..ir.core import Region
+from .transformer import liveness
 from ..memory import DenseMemoryLayout
 from ..ast.node import Permute, Node, Broadcast
 
@@ -26,11 +29,12 @@ class AST2ControlFlow(Visitor):
     self._bound = dict()
 
   def cfg(self):
-    return self._cfg + [ProgramPoint(None)]
+    """The statements the kernel is made of, as a region."""
+    return Region(list(self._cfg))
 
   def lastGuard(self):
     """The guard that the statement visited last runs under."""
-    return self._cfg[-1].action.getGuard()
+    return self._cfg[-1].getGuard()
 
   def _ml(self, node):
     return DenseMemoryLayout(node.shape()) if self._simpleMemoryLayout else node.memoryLayout()
@@ -41,7 +45,7 @@ class AST2ControlFlow(Visitor):
       permute.computeMemoryLayout()
     permute.datatype = permute[0].datatype
     result = self._nextTemporary(permute)
-    action = ProgramAction(result, Expression(permute, self._ml(permute), [variable]), False, condition=self._guard[-1])
+    action = ProgramAction.of(permute, result, [variable], False, condition=self._guard[-1])
     self._addAction(action)
     return result
 
@@ -73,15 +77,15 @@ class AST2ControlFlow(Visitor):
     variables = [self.visit(child) for child in node]
 
     result = self._nextTemporary(node)
-    action = ProgramAction(result, Expression(node, self._ml(node), variables), False, condition=self._guard[-1])
+    action = ProgramAction.of(node, result, variables, False, condition=self._guard[-1])
     self._addAction(action)
 
     return result
 
   def visit_SliceView(self, node):
     var = self.visit(node.term())
-    ml = node.getMemoryLayout(var.memoryLayout())
-    return VariableView(var, ml, node.eqspp())
+    ml = node.getMemoryLayout(var.memoryLayout)
+    return IndexedTensorDescription.view(var, node.indices, ml, node.eqspp())
 
   def visit_Accumulate(self, node):
     # each variable along with the term it stands for, which knows its indices
@@ -100,7 +104,7 @@ class AST2ControlFlow(Visitor):
     add = False
     for var, term in summands:
       rhs = self._addPermuteIfRequired(node.indices, term, var)
-      action = ProgramAction(tmp, rhs, add, condition=self._guard[-1])
+      action = ProgramAction.copy(tmp, rhs, add, condition=self._guard[-1])
       self._addAction(action)
       add = True
 
@@ -118,7 +122,7 @@ class AST2ControlFlow(Visitor):
     variable = self.visit(term)
 
     result = self._nextTemporary(node)
-    action = ProgramAction(result, variable, False, scalar, condition=self._guard[-1])
+    action = ProgramAction.copy(result, variable, False, scalar, condition=self._guard[-1])
     self._addAction(action)
 
     return result
@@ -147,7 +151,7 @@ class AST2ControlFlow(Visitor):
       rhs = self._addPermuteIfRequired(node.indices, node.rightTerm(), rVar)
 
       lVar = self.visit(node[0])
-      self._addAction(ProgramAction(lVar, rhs, False, condition=guard))
+      self._addAction(ProgramAction.copy(lVar, rhs, False, condition=guard))
     finally:
       self._guard.pop()
 
@@ -160,7 +164,12 @@ class AST2ControlFlow(Visitor):
   def visit_IndexedTensor(self, node):
     name = self._variableName(node)
     self._bindName(name, node.tensor, node.datatype)
-    return Variable(name, name in self._writable, self._ml(node), node.eqspp(), node.tensor, datatype=node.datatype, is_temporary=node.tensor.temporary)
+    constant = node.tensor.is_compute_constant()
+    return IndexedTensorDescription(
+      name, node.indices, self._ml(node), node.eqspp(), constant,
+      node.tensor.temporary, node.tensor.values() if constant else None,
+      node.datatype, node.tensor.addressing, node.tensor,
+      name in self._writable)
 
   @staticmethod
   def _variableName(node):
@@ -215,77 +224,50 @@ class AST2ControlFlow(Visitor):
       'IfThenElse is not lowered yet; use yateto.functions.where (Elementwise(Ternary)).')
 
   def _addAction(self, action):
-    self._cfg.append(ProgramPoint(action))
+    self._cfg.append(action)
 
   def _nextTemporary(self, node):
     name = f'{self.TEMPORARY_RESULT}{self._tmp}'
     self._tmp += 1
-    return Variable(name, True, self._ml(node), node.eqspp(), is_temporary=True, datatype=node.datatype)
+    return IndexedTensorDescription(name, node.indices, self._ml(node),
+                                    node.eqspp(), is_temporary=True,
+                                    datatype=node.datatype, writable=True)
 
   def updateWritable(self, name):
     self._writable = self._writable | {name}
     # Set variables writable that were added beforehand
-    for pp in self._cfg:
-      if pp.action:
-        pp.action.setVariablesWritable(name)
-
-class SortedGlobalsList(object):
-  def visit(self, cfg):
-    V = set()
-    for pp in cfg:
-      if pp.action:
-        V = V | pp.action.result.variables() | pp.action.allVariables()
-    return sorted([var for var in V if var.isGlobal()], key=lambda x: str(x))
-
-class SortedPrefetchList(object):
-  def visit(self, cfg):
-    V = set()
-    for pp in cfg:
-      if pp.action and pp.action.isRHSExpression() and pp.action.term.node.prefetch is not None:
-        V = V | {pp.action.term.node.prefetch}
-    return sorted([v for v in V], key=lambda x: x.name())
-
-def _scalarsOf(cfg):
-  S = set()
-  for pp in cfg:
-    if pp.action:
-      scalars = pp.action.scalar if isinstance(pp.action.scalar, list) else [pp.action.scalar]
-      S = S | {scalar for scalar in scalars if isinstance(scalar, Tensor)}
-  return S
+    for action in self._cfg:
+      action.setVariablesWritable(name)
 
 class ScalarsSet(object):
   """The scalars the caller sets, i.e. the ones in the kernel signature: the
-  factors of the actions, and the ones an action reads among its operands."""
+  factors of the statements, and the ones a statement reads among its operands
+  or is guarded by. A statement that can never run asks for none."""
 
   def visit(self, cfg):
-    scalars = _scalarsOf(cfg) | {var.tensor for var in SortedGlobalsList().visit(cfg)
-                                 if var.tensor.isPassedByValue()}
+    scalars = set()
+    for action in cfg:
+      if action.getGuard().isNever():
+        continue
+      if isinstance(action.scalar, Tensor):
+        scalars.add(action.scalar)
+      scalars |= {var.tensor for var in action.allVariables() if var.isPassedByValue()}
     # a derived scalar is computed in the prologue, so it also pulls in the
     # named scalars its expression reads
     for derived in [s for s in scalars if isinstance(s, DerivedScalar)]:
       scalars = scalars | derived.dependencies()
     return {scalar for scalar in scalars if not scalar.temporary}
 
-class DerivedScalarsList(object):
-  """The scalars the kernel computes before it does anything else."""
-
-  def visit(self, cfg):
-    derived = [s for s in _scalarsOf(cfg) if isinstance(s, DerivedScalar)]
-    return sorted(derived, key=lambda s: s.name())
-
 class PrettyPrinter(object):
   def __init__(self, printPPState = False):
     self._printPPState = printPPState
 
   def visit(self, cfg):
-    for pp in cfg:
-      if self._printPPState:
-        if pp.live:
-          print('L =', pp.live)
-        if pp.initBuffer:
-          print('Init =', pp.initBuffer)
-      if pp.action:
-        actionRepr = str(pp.action.term)
-        if pp.action.scalar is not None:
-          actionRepr = str(pp.action.scalar) + ' * ' + actionRepr
-        print( '  {} {} {}'.format(pp.action.result, '+=' if pp.action.add else '=', actionRepr) )
+    live = liveness(cfg) if self._printPPState else None
+    for position, action in enumerate(cfg):
+      if live is not None:
+        print('L =', live[position])
+      actionRepr = action.rhs()
+      if action.scalar is not None:
+        actionRepr = str(action.scalar) + ' * ' + actionRepr
+      print( '  {} {} {}'.format(action.result, '+=' if action.add else '=', actionRepr) )

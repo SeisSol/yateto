@@ -11,8 +11,9 @@ import pytest
 
 from yateto import Generator, Tensor
 from yateto.codegen.conditional import ConditionalCount, conditionNames
-from yateto.controlflow.graph import Guard, Variable
+from yateto.description import TensorDescription
 from yateto.gemm_configuration import GeneratorCollection
+from yateto.guard import Guard
 from yateto.type import Datatype
 
 import yateto.functions as yf
@@ -24,7 +25,8 @@ FUNCTIONS = ('nonZeroFlops', 'hardwareFlops', 'inboundConstBytes', 'inboundBytes
 
 def condition(name, version=0, polarity=True):
     tensor = Tensor(name, (), datatype=Datatype.BOOL)
-    return Guard.literal(Variable(name, True, tensor.memoryLayout(), tensor=tensor), version, polarity)
+    variable = TensorDescription(name, tensor.memoryLayout(), tensor.spp(), tensor=tensor, writable=True)
+    return Guard.literal(variable, version, polarity)
 
 
 class TestCount:

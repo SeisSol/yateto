@@ -1049,9 +1049,6 @@ class MemoryLayoutView(MemoryLayout):
   def __eq__(self, other):
     return self.storage() == other.storage() and self.relranges() == other.relranges()
 
-  def hasValue(self, entry):
-    return self.base.hasValue(self.relidx(entry))
-
   def address(self, entry):
     return self.base.address(self.relidx(entry))
 

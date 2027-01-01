@@ -1,3 +1,4 @@
+import collections
 import copy
 import itertools
 import re
@@ -6,7 +7,7 @@ from functools import wraps
 from yateto import Tensor
 from .ast.cost import BoundingBoxCostEstimator
 from .ast.node import Node
-from .ast.visitor import ComputeOptimalFlopCount, FindIndexPermutations, FindPrefetchCapabilities, UseDeviceLayouts, ListTensors
+from .ast.visitor import ComputeOptimalFlopCount, FindIndexPermutations, FindPrefetchCapabilities, ListTensors, UseDeviceLayouts
 from .ast.transformer import *
 from .codegen.cache import *
 from .codegen.datacache import DataCache
@@ -17,11 +18,13 @@ from .codegen.code import Cpp
 from .codegen.test_framework import *
 from .codegen.visitor import *
 from .controlflow.visitor import AST2ControlFlow
+from .controlflow.reuse import ReuseComputations
 from .controlflow.transformer import *
-from .gemm_configuration import GeneratorCollection, DefaultGeneratorCollection, BLASlike, tinytc, GemmForge
+from .controlflow.verify import verify
+from .controlflow.visitor import ScalarsSet
+from .gemm_configuration import GeneratorCollection, DefaultGeneratorCollection, BLASlike
 from typing import List
 from io import StringIO
-import importlib.util
 
 
 class Kernel(object):
@@ -69,6 +72,8 @@ class Kernel(object):
     self.nonZeroFlops = -1
     #: The same count by the conditions its statements are under.
     self.guardedFlops = None
+    #: Per graph pass, how often it rewrote something.
+    self.rewrites = collections.Counter()
 
   @classmethod
   def isValidName(cls, name):
@@ -94,15 +99,16 @@ class Kernel(object):
     for ast in self.ast:
       ast2cf.visit(ast)
     self.cfg = ast2cf.cfg()
-    self.cfg = LivenessAnalysis().visit(self.cfg)
 
-  def prepareUntilCodeGen(self, cost_estimator, enableFusedGemm: bool, productsAsGemms: bool = False,
-                          deviceLayouts: bool = False):
+  def prepareUntilCodeGen(self, cost_estimator, productsAsGemms: bool = False,
+                          deviceLayouts: bool = False, reuse: bool = False):
     """`productsAsGemms`: the generators for this kernel do products as
     GEMMs and know nothing element-wise, see ast.cost.ProductsAsGemms.
     `deviceLayouts`: the generator for this kernel reads the tensors as the
     device holds them (`Tensor.deviceLayout`), and the kernel is optimized
-    and generated against those layouts."""
+    and generated against those layouts.
+    `reuse`: what the kernel has computed once it does not compute again, see
+    controlflow.reuse."""
     if deviceLayouts:
       for ast in self.ast:
         UseDeviceLayouts().visit(ast)
@@ -144,15 +150,52 @@ class Kernel(object):
       ast2cf.visit(ast)
       self.guardedFlops.add([ast2cf.lastGuard()], flops)
     self.cfg = ast2cf.cfg()
-    self.cfg = MergeScalarMultiplications().visit(self.cfg)
-    self.cfg = LivenessAnalysis().visit(self.cfg)
-    self.cfg = SubstituteForward().visit(self.cfg)
-    self.cfg = SubstituteBackward().visit(self.cfg)
-    self.cfg = RemoveEmptyStatements().visit(self.cfg)
-    self.cfg = MergeActions().visit(self.cfg)
-    if self.target == 'gpu' and enableFusedGemm:
-      self.cfg = FindFusedGemms().visit(self.cfg)
-      self.cfg = LivenessAnalysis().visit(self.cfg)
+    self._reportGraph('as it is built')
+    self.rewrites = collections.Counter()
+    passes = [ReuseComputations()] if reuse else []
+    passes += [MergeScalarMultiplications(), SubstituteForward(), SubstituteBackward(),
+               MergeActions()]
+    for graphPass in passes:
+      self.cfg = graphPass.visit(self.cfg)
+      name = type(graphPass).__name__
+      self.rewrites[name] += graphPass.rewrites
+      if graphPass.rewrites > 0:
+        self._reportGraph(f'after {name}', reuse)
+    self._reportUnreachable()
+
+  def _reportGraph(self, when, reuse=False):
+    """Say where the graph is not shaped the way the passes take it to be.
+
+    Nothing downstream checks; propagating a copy and dropping a dead one
+    read the graph as though a temporary had one definition, no views and one
+    guard. Where that is not so, the answer they arrive at is not wrong in a
+    way that shows.
+    """
+    for finding in verify(self.cfg, reuse):
+      print(f'Note: in kernel "{self.name}" {when}, {finding}.')
+
+  def _reportUnreachable(self):
+    """Say which statements can never run, and what leaves with them.
+
+    A guard that can never hold is written as such: a condition that is a
+    plain false rather than something the kernel reads. The statement is
+    generated nowhere, and a tensor no other statement names goes out of the
+    kernel's interface with it -- which is either what was asked for, or a
+    condition that came out contradictory somewhere it was not meant to.
+    """
+    unreachable = [action for action in self.cfg if action.getGuard().isNever()]
+    if not unreachable:
+      return
+    named = lambda action: action.result.variables() | action.allVariables()
+    reached = set()
+    for action in self.cfg:
+      if not action.getGuard().isNever():
+        reached |= named(action)
+    dropped = sorted({str(var) for action in unreachable for var in named(action)
+                      if var.isGlobal() and var not in reached})
+    what = f', and with them {", ".join(dropped)}' if dropped else ''
+    print(f'Note: {len(unreachable)} statement(s) of kernel "{self.name}" can never '
+          f'run and are not generated{what}.')
 
   def prefetch(self):
     return self._prefetch
@@ -229,11 +272,11 @@ class KernelFamily(object):
     for kernel in self._kernels.values():
       kernel.prepareUntilUnitTest(arch)
 
-  def prepareUntilCodeGen(self, costEstimator, enableFusedGemm: bool, productsAsGemms=lambda target: False,
-                          deviceLayouts=lambda target: False):
+  def prepareUntilCodeGen(self, costEstimator, productsAsGemms=lambda target: False,
+                          deviceLayouts=lambda target: False, reuse=lambda target: False):
     for kernel in self._kernels.values():
-      kernel.prepareUntilCodeGen(costEstimator, enableFusedGemm, productsAsGemms(kernel.target),
-                                 deviceLayouts(kernel.target))
+      kernel.prepareUntilCodeGen(costEstimator, productsAsGemms(kernel.target),
+                                 deviceLayouts(kernel.target), reuse(kernel.target))
 
 def costEstimatorFor(costEstimator, target):
   """Which estimator a kernel for this target is reassociated with.
@@ -419,6 +462,26 @@ class Generator(object):
       family.add(indexedName, ast, prefetch, namespace, target=target,
                  attrs=attrs)
 
+  def _reportRewrites(self):
+    """How often each graph pass rewrote something, over every kernel.
+
+    One line, because the answer is what decides whether a pass is worth
+    keeping: one that never rewrote anything here is one the others have
+    taken over on this input, and moving it anywhere would be moving nothing.
+    """
+    rewrites = collections.Counter()
+    for kernel in self._allKernels():
+      rewrites.update(kernel.rewrites)
+    if not rewrites:
+      return
+    print('Graph passes: ' + ', '.join(f'{name} {rewrites[name]}'
+                                       for name in sorted(rewrites)))
+
+  def _allKernels(self):
+    return list(self._kernels) + [kernel
+                                  for family in self._kernelFamilies.values()
+                                  for kernel in family.kernels()]
+
   @classmethod
   def _headerGuardName(self, namespace, fileBaseName):
     partlist = namespace.upper().split('::') + [fileBaseName.upper(), self.HEADER_GUARD_SUFFIX]
@@ -436,17 +499,18 @@ class Generator(object):
                routine_exporters={},
                # The frameworks to write unit tests of the kernels for, by the
                # names of UNIT_TEST_FRAMEWORKS.
-               unit_tests=None
+               unit_tests=None,
+               # Write the regions of every kernel next to it, after each pass
+               # that changed them (kernel.trace).
+               trace=False,
+               # Whether a kernel keeps what it has computed for whoever needs
+               # it again, instead of computing it again (controlflow.reuse):
+               # yes or no, or a mapping from target to that.
+               reuse=False
                ):
 
     if not gemm_cfg:
       gemm_cfg = DefaultGeneratorCollection(self._arch)
-
-    hasGemmforge = any([isinstance(tool, GemmForge) for tool in gemm_cfg.gemmTools])
-    hasTinytc = any([isinstance(tool, tinytc) for tool in gemm_cfg.gemmTools])
-
-    chainforge_spec = importlib.util.find_spec('chainforge')
-    enableFusedGemm = (hasGemmforge and bool(chainforge_spec)) or hasTinytc
 
     # Which kernels read the tensors as the device holds them: those for the
     # device that an exporter generates which says it reads device layouts
@@ -471,6 +535,8 @@ class Generator(object):
           f'The tensors of this build are laid out by {rule}, and its device code generator '
           f'states {"no rule" if stated is None else stated}: a build follows the device '
           f'layout rule of the generator that reads its device kernels, and only that one.')
+
+    reuses = lambda target: reuse.get(target, False) if isinstance(reuse, dict) else reuse
 
     print('Deducing indices...')
     for kernel in self._kernels:
@@ -522,11 +588,12 @@ class Generator(object):
     print('Optimizing ASTs...')
     for kernel in self._kernels:
       print(f'{kernel.name} ({len(kernel.ast)} AST(s))')
-      kernel.prepareUntilCodeGen(cost_estimator, enableFusedGemm, productsAsGemms(kernel.target),
-                                 deviceLayouts(kernel.target))
+      kernel.prepareUntilCodeGen(cost_estimator, productsAsGemms(kernel.target),
+                                 deviceLayouts(kernel.target), reuses(kernel.target))
     for family in self._kernelFamilies.values():
       print(f'{family.name} ({sum(len(kernel.ast) for kernel in family.kernels())} AST(s))')
-      family.prepareUntilCodeGen(cost_estimator, enableFusedGemm, productsAsGemms, deviceLayouts)
+      family.prepareUntilCodeGen(cost_estimator, productsAsGemms, deviceLayouts, reuses)
+    self._reportRewrites()
 
     # Create mapping from namespace to kernel/family
     kernel_dict = {}
@@ -595,6 +662,7 @@ class Generator(object):
                                                  routine_exporters, namespace,
                                                  families=families,
                                                  deviceLayouts=deviceLayouts)
+    optKernelGenerator.trace = trace
 
     # Immediate operands some generator read from memory after all:
     # tensor name -> (operations that did, {kernel or family: how many kernels})

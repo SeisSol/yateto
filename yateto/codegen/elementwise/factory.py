@@ -9,7 +9,7 @@ from ...ops import Operation
 import numpy as np
 
 class Description(object):
-  def __init__(self, alpha, add: bool, optype: Operation, result: IndexedTensorDescription, terms, termTemplate, nodeTermIndices, datatype):
+  def __init__(self, alpha, add: bool, optype: Operation, result: IndexedTensorDescription, terms, termTemplate, nodeTermIndices):
     self.alpha = alpha
     self.add = add
     self.result = result
@@ -17,8 +17,6 @@ class Description(object):
     self.optype = optype
     self.termTemplate = termTemplate
     self.nodeTermIndices = nodeTermIndices
-    # what the operation gives, whatever the result keeps it as
-    self.datatype = datatype
 
     # a sparse operand is emitted by unrolling, not by an address expression:
     # its addressString is empty by design

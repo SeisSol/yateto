@@ -35,7 +35,7 @@ class FusedGemms:
                                  a=self._cache[op1.name],
                                  b=self._cache[op2.name],
                                  c=self._cache[res.name],
-                                 alpha=scalar,
+                                 alpha=self._factor(scalar),
                                  beta=1.0 if add else 0.0,
                                  strict_match=False,
                                  prefer_align=can_be_aligned))
@@ -52,6 +52,17 @@ class FusedGemms:
     routine_name = chainforge_generator.get_base_name()
     routineCache.addRoutine(routine_name, ChainForgeWriter(chainforge_generator))
     return flops
+
+  @staticmethod
+  def _factor(scalar, argument='alpha'):
+    """The factor of a GEMM, as chainforge takes it.
+
+    chainforge writes a number into the kernel. A factor that is known only at
+    run time is an argument of the kernel, and chainforge takes it as a string:
+    the name of the argument, or what the call hands over for it. Only the last
+    GEMM of a chain has such a factor.
+    """
+    return float(scalar) if isinstance(scalar, (int, float)) else argument
 
   def _can_be_aligned(self, node, res, op1):
     res_tensor = IndexedTensorDescription.fromNode(res, node)
@@ -141,7 +152,7 @@ class FusedGemms:
     alpha = self._descr.scalar[-1]
     return generator.generate_call_site(mat_name_map,
                                         offset_name_map,
-                                        alpha,
+                                        self._factor(alpha, str(alpha)),
                                         beta,
                                         BatchedOperationsAux.NUM_ELEMENTS_NAME,
                                         BatchedOperationsAux.flags_arg(self._attrs),

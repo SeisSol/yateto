@@ -122,13 +122,14 @@ class GemmGen(object):
     if d.isACsc:
       sppA = d.leftTerm.memoryLayout.entries(m, k)
       sppARows = d.leftTerm.memoryLayout.shape()[0]
+    rangesB = (n, k) if d.transB else (k, n)
     if d.isBCsc:
-      sppB = d.rightTerm.memoryLayout.entries(k, n)
+      sppB = d.rightTerm.memoryLayout.entries(*rangesB)
       sppBRows = d.rightTerm.memoryLayout.shape()[0]
 
       # where the entries of B lie along k, but for those that are not multiplied
       # (a column layout lists the entries in all rows, not just in those of the window)
-      inB = [entry[0] for entry in sppB if 0 <= entry[0] < k.size()]
+      inB = [entry[1 if d.transB else 0] for entry in sppB if 0 <= entry[0] < rangesB[0].size()]
 
     if d.isACsc and d.isBCsc:
       # count the flops by splitting into outer products (i.e. partition by k)
@@ -294,7 +295,7 @@ class GemmGen(object):
       else:
         pointerA = self._pointer(d.leftTerm, (m.start, k.start), d.transA)
       if sppB is not None:
-        firstB, sppB = d.rightTerm.memoryLayout.countedEntries(k, n)
+        firstB, sppB = d.rightTerm.memoryLayout.countedEntries(*rangesB)
         pointerB = self._at(d.rightTerm, firstB)
       else:
         pointerB = self._pointer(d.rightTerm, (k.start, n.start), d.transB)
@@ -378,17 +379,25 @@ def _pspammInProcess(cmd):
     return None
   try:
     import pypspamm.cli
-    from pypspamm.codegen.forms import Loop
   except ImportError:
     return None
-  # PSpaMM numbers the loops it writes through the life of its process, and a
-  # run of the program starts from zero. So does every routine here, which
-  # keeps its code the code the program writes, whatever came before it.
-  if not isinstance(getattr(Loop, '_labels', None), list):
-    return None
+  # PSpaMM says whether its command line may run in one process any number of
+  # times. One that does not say so numbers the loops it writes through the life
+  # of its process, and a run of the program starts from zero. So does every
+  # routine here, which keeps its code the code the program writes, whatever
+  # came before it.
+  numbered = None
+  if not getattr(pypspamm.cli, 'capabilities', dict)().get('inprocess'):
+    try:
+      from pypspamm.codegen.forms import Loop as numbered
+    except ImportError:
+      return None
+    if not isinstance(getattr(numbered, '_labels', None), list):
+      return None
 
   def run(cmd, argList):
-    Loop._labels.clear()
+    if numbered is not None:
+      numbered._labels.clear()
     output = io.StringIO()
     argv = sys.argv
     sys.argv = argList
@@ -436,6 +445,35 @@ def pspammCapabilities(cmd):
     return {}
   return capabilities if isinstance(capabilities, dict) else {}
 
+def pspammVectors(host, masked=()):
+  """What PSpaMM calls the architecture `host`, by the vectors that it may take
+  there, the longest ones first, as pairs of a name and a number of bytes; and
+  whether the kernels mask a vector that the last rows do not fill. For
+  `masked`, see `pspammArch`."""
+  if host in ['hsw', 'naples', 'rome', 'milan', 'avx2-256']:
+    # names are Zen1, Zen2, Zen3, respectively
+    # no explicit support for these archs yet, but they have the same instruction sets (AVX2+FMA3) that HSW also needs
+    return [('hsw', 32), ('hsw128', 16)], 'hsw' in masked
+  if host == 'avx2-128':
+    return [('hsw128', 16)], 'hsw' in masked
+  if host == 'lasx':
+    return [('lasx', 32), ('lsx', 16)], False
+  if host == 'lsx':
+    return [('lsx', 16)], False
+  if host in ['thunderx2t99', 'neon'] or host.startswith('apple-m'):
+    return [('arm', 16)], False
+  if host == 'a64fx':
+    return [('arm_sve512', 64)], True
+  if host.startswith('sve'):
+    return [(f'arm_{host}', int(host[3:]) // 8)], True # TODO(David): rename to sveLEN only
+  if host in ['bergamo', 'turin']:
+    return [('skx', 64)], True
+  if host.startswith('avx10'):
+    return [('knl' + host[6:], int(host[6:]) // 8)], True
+  if host.startswith('rvv'):
+    return [(host, int(host[3:]) // 8)], True
+  return [(host, 64)], True # knl, skx
+
 def pspammArch(host, rows, datatype, masked=(), tile=None):
   """How PSpaMM calls the architecture `host` for a product with `rows` rows of
   `datatype`, or None where it cannot do one.
@@ -446,44 +484,28 @@ def pspammArch(host, rows, datatype, masked=(), tile=None):
   vectors of half the width as well, and the widest ones that fit are taken.
 
   `masked` lists the architectures (hsw for AVX2) on which the routine of this
-  product takes any number of rows all the same, see `PSpaMM.masked`.
+  product takes any number of rows all the same, see `PSpaMM.masked`. Where all
+  do, `rows` is None.
 
   Of a sparse A, a routine reads whole vectors: `tile` is the number of rows, a
   power of two, that the pattern of A has all entries of or none, in every
   column (`Sparsity.blockShape`). None stands for an A that is dense, or that
   the routine does not read.
   """
-  masks = False
-  if host in ['hsw', 'naples', 'rome', 'milan', 'avx2-256']:
-    # names are Zen1, Zen2, Zen3, respectively
-    # no explicit support for these archs yet, but they have the same instruction sets (AVX2+FMA3) that HSW also needs
-    vectors, masks = [('hsw', 32), ('hsw128', 16)], 'hsw' in masked
-  elif host == 'avx2-128':
-    vectors, masks = [('hsw128', 16)], 'hsw' in masked
-  elif host == 'lasx':
-    vectors = [('lasx', 32), ('lsx', 16)]
-  elif host == 'lsx':
-    vectors = [('lsx', 16)]
-  elif host in ['thunderx2t99', 'neon'] or host.startswith('apple-m'):
-    vectors = [('arm', 16)]
-  elif host == 'a64fx':
-    vectors, masks = [('arm_sve512', 64)], True
-  elif host.startswith('sve'):
-    vectors, masks = [(f'arm_{host}', int(host[3:]) // 8)], True # TODO(David): rename to sveLEN only
-  elif host in ['bergamo', 'turin']:
-    vectors, masks = [('skx', 64)], True
-  elif host.startswith('avx10'):
-    vectors, masks = [('knl' + host[6:], int(host[6:]) // 8)], True
-  elif host.startswith('rvv'):
-    vectors, masks = [(host, int(host[3:]) // 8)], True
-  else: # knl, skx
-    vectors, masks = [(host, 64)], True
-
+  vectors, masks = pspammVectors(host, masked)
   size = datatype.size()
   for name, vector in vectors:
-    if (masks or rows * size % vector == 0) and (tile is None or tile * size >= vector):
+    if (masks or rows is None or rows * size % vector == 0) and (tile is None or tile * size >= vector):
       return name
   return None
+
+#: What PSpaMM calls the datatypes that it has kernels for on some architecture.
+PSPAMM_PRECISIONS = {
+  Datatype.BF16: 'BF16',
+  Datatype.F16: 'H',
+  Datatype.F32: 'S',
+  Datatype.F64: 'D',
+}
 
 class ExecuteGemmGen(RoutineGenerator):
   def __init__(self, arch, gemmDescr, sppA, sppARows, sppB, sppBRows, gemm_cfg, valuesA=None, tileA=None):
@@ -556,14 +578,7 @@ Stderr: {result.stderr}""")
     assert self._gemmDescr['datatypeC'] == self._gemmDescr['datatypeB']
 
     if self._mode == 'pspamm':
-      assert self._gemmDescr['datatypeC'] in [Datatype.BF16, Datatype.F16, Datatype.F32, Datatype.F64]
-
-      precision = {
-        Datatype.BF16: 'BF16',
-        Datatype.F16: 'H',
-        Datatype.F32: 'S',
-        Datatype.F64: 'D'
-      }[self._gemmDescr['datatypeC']]
+      precision = PSPAMM_PRECISIONS[self._gemmDescr['datatypeC']]
 
       assert self._pspammArch is not None, 'PSpaMM.supported tells which products it can do'
       argList = [
@@ -590,7 +605,7 @@ Stderr: {result.stderr}""")
       if self._gemmDescr['transA']:
         argList.extend(['--atranspose', 'true'])
       if self._gemmDescr['transB']:
-        argList.extend(['--btranspose', 'true'])
+        argList.append('--btranspose')
       for key, val in self._blockSize.items():
         argList.extend(['--' + key, val])
     else:
@@ -666,8 +681,10 @@ Stderr: {result.stderr}""")
       # those that the routine reads
       return max([least] + [row + 1 for row, _ in spp or []])
 
+    # the pattern of a transposed B is the one that is stored
+    columnsB = self._gemmDescr['K' if self._gemmDescr['transB'] else 'N']
     with SparsityWrapper((rows(self._gemmDescr['M'], self._sppA), self._gemmDescr['K']), self._sppA, self._valuesA) as afile:
-      with SparsityWrapper((rows(self._sppBRows if self._mode=='pspamm' else self._gemmDescr['K'], self._sppB), self._gemmDescr['N']), self._sppB) as bfile:
+      with SparsityWrapper((rows(self._sppBRows if self._mode=='pspamm' else self._gemmDescr['K'], self._sppB), columnsB), self._sppB) as bfile:
         if self._mode == 'libxsmm':
           assert afile is None or bfile is None
           if afile is not None:

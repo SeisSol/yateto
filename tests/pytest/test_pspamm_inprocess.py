@@ -88,6 +88,16 @@ class TestWhichProgramRunsInProcess:
         wrapper = 'import subprocess, sys\nsys.exit(subprocess.call(["pspamm-generator"] + sys.argv[1:]))\n'
         assert gemmgen._pspammInProcess(program(programs, 'pspamm-wrapper', sys.executable, wrapper)) is None
 
+    def test_a_pspamm_that_says_that_it_can(self, programs, monkeypatch):
+        """One that does not say so has to number its loops where yateto can start over."""
+        cli = pytest.importorskip('pypspamm.cli')
+        forms = pytest.importorskip('pypspamm.codegen.forms')
+        monkeypatch.delattr(forms.Loop, '_labels', raising=False)
+        for says in (True, False):
+            monkeypatch.setattr(cli, 'capabilities', lambda: {'inprocess': says}, raising=False)
+            name = program(programs, f'pspamm-{says}', sys.executable)
+            assert says == (gemmgen._pspammInProcess(name) is not None)
+
     def test_not_a_binary(self, programs):
         (programs / 'pspamm-binary').write_bytes(b'\x7fELF\x02\x01\x01\x00')
         (programs / 'pspamm-binary').chmod(0o755)

@@ -81,8 +81,9 @@ class TestEntriesOutsideTheGemm:
         assert '* B[0 + 0];' in kernel
         assert '* B[0 + 2];' in kernel
 
-    def test_the_operations_are_those_inside_the_product(self, tmp_path):
+    def test_the_operations_are_those_inside_the_product(self, tmp_path, monkeypatch):
         """The routine steps over the value in row 3."""
+        monkeypatch.setattr(PSpaMM, 'tiny', lambda self, *product: False)
         arch = useArchitectureIdentifiedBy('dskx')
         A, B, C = operands()
         g = Generator(arch)

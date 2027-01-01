@@ -65,6 +65,12 @@ class TestTheArchitecture:
     def test_of_avx2_takes_any_rows_where_the_routine_masks_the_last_ones(self, host, expected):
         assert {gemmgen.pspammArch(host, rows, Datatype.F64, ('hsw',)) for rows in range(1, 9)} == {expected}
 
+    @pytest.mark.parametrize('host, expected', [
+        ('hsw', 'hsw'), ('avx2-128', 'hsw128'), ('lasx', 'lasx'), ('lsx', 'lsx'), ('neon', 'arm'), ('skx', 'skx'),
+    ])
+    def test_is_the_one_of_the_host_where_any_rows_go(self, host, expected):
+        assert gemmgen.pspammArch(host, None, Datatype.F64) == expected
+
     def test_of_another_host_does_not_change_with_the_masks_of_avx2(self):
         assert gemmgen.pspammArch('neon', 1, Datatype.F64, ('hsw',)) is None
 
@@ -90,7 +96,9 @@ def aligned(name, alignment):
 
 
 @pytest.mark.parametrize('rows, takes', [(1, False), (2, True), (3, False), (4, True), (6, True)])
-def test_the_tool_leaves_rows_that_fill_no_vector_to_others(rows, takes):
+def test_the_tool_leaves_rows_that_fill_no_vector_to_others(monkeypatch, rows, takes):
+    """Unless PSpaMM says that it takes any (see test_pspamm_products.py)."""
+    monkeypatch.setattr(PSpaMM, 'capabilities', lambda self: {})
     pspamm = PSpaMM(aligned('rome', 16))
 
     assert takes == pspamm.supported(rows, 4, 8, DENSE, DENSE, False, False, 1.0, 0.0, True, True,
@@ -115,8 +123,8 @@ def test_a_sparse_A_that_is_read_in_a_build_that_aligns_to_less(tmp_path, host, 
     arch = aligned(host, alignment)
     g = Generator(arch)
     A = Tensor('A', (8, 6), inBlocks(8, block), memoryLayoutClass=AlignedCSCMemoryLayout)
-    B = Tensor('B', (6, 3))
-    C = Tensor('C', (8, 3), alignStride=True)
+    B = Tensor('B', (6, 9))
+    C = Tensor('C', (8, 9), alignStride=True)
     g.add('k', C['ij'] <= A['ik'] * B['kj'])
     g.generate(str(tmp_path), gemm_cfg=GeneratorCollection([PSpaMM(arch)]))
 
@@ -139,8 +147,8 @@ def test_a_routine_leaves_the_rows_behind_its_own_alone(tmp_path, rows):
     """Compiled and run: every row holds its product, and nothing is written behind the last one."""
     arch = aligned('hsw', 16)
     g = Generator(arch)
-    A = Tensor('A', (rows, 5), alignStride=True)
-    B = Tensor('B', (5, 3))
+    A = Tensor('A', (rows, 13), alignStride=True)
+    B = Tensor('B', (13, 3))
     C = Tensor('C', (rows, 3), alignStride=True)
     g.add('k', C['ij'] <= A['ik'] * B['kj'])
     out = tmp_path / 'out'
@@ -153,14 +161,14 @@ def test_a_routine_leaves_the_rows_behind_its_own_alone(tmp_path, rows):
         'long long libxsmm_num_total_flops = 0;\nlong long pspamm_num_total_flops = 0;\n'
         'int main() {\n'
         f'  constexpr int M = {rows};\n'
-        '  alignas(32) double A[M * 5], B[5 * 3], C[M * 3 + 8];\n'
-        '  for (int i = 0; i < M * 5; ++i) A[i] = 1.0 + i % 7;\n'
-        '  for (int i = 0; i < 5 * 3; ++i) B[i] = 2.0 - i % 4;\n'
+        '  alignas(32) double A[M * 13], B[13 * 3], C[M * 3 + 8];\n'
+        '  for (int i = 0; i < M * 13; ++i) A[i] = 1.0 + i % 7;\n'
+        '  for (int i = 0; i < 13 * 3; ++i) B[i] = 2.0 - i % 4;\n'
         '  for (double& c : C) c = -77.0;\n'
         '  yateto::kernel::k krnl;\n  krnl.A = A;\n  krnl.B = B;\n  krnl.C = C;\n  krnl.execute();\n'
         '  int wrong = 0;\n'
         '  for (int j = 0; j < 3; ++j)\n    for (int i = 0; i < M; ++i) {\n'
-        '      double sum = 0.0;\n      for (int k = 0; k < 5; ++k) sum += A[i + k * M] * B[k + j * 5];\n'
+        '      double sum = 0.0;\n      for (int k = 0; k < 13; ++k) sum += A[i + k * M] * B[k + j * 13];\n'
         '      wrong += sum == C[i + j * M] ? 0 : 1;\n    }\n'
         '  for (int i = M * 3; i < M * 3 + 8; ++i) wrong += C[i] == -77.0 ? 0 : 1;\n'
         '  std::printf("%d\\n", wrong);\n}\n')

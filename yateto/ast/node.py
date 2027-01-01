@@ -267,6 +267,11 @@ class IndexedTensor(Node):
     super().__init__()
     self.tensor = tensor
     self.indices = Indices(indexNames, self.tensor.shape())
+    #: Whether this occurrence reads the tensor as the device holds it
+    #: (`Tensor.deviceLayout`) rather than as the host does. Set for every
+    #: tensor of a kernel whose generator reads device layouts, before the
+    #: kernel is optimized (`UseDeviceLayouts`).
+    self.onDevice = False
 
   def nonZeroFlops(self):
     return 0
@@ -281,10 +286,11 @@ class IndexedTensor(Node):
     return self.tensor.name()
 
   def memoryLayout(self):
-    return self.tensor.memoryLayout()
+    return self.tensor.layoutFor(self.onDevice)
 
   def __deepcopy__(self, memo):
     it = IndexedTensor(self.tensor, str(self.indices))
+    it.onDevice = self.onDevice
     if self._eqspp is not None:
       it._eqspp = self._eqspp.copy()
     return it
@@ -505,10 +511,34 @@ class Contraction(BinOp):
     assert len(spps) == 2
     return _productContractionLoGSparsityPattern(self, *spps)
 
+# fewer points than this do not fill a vector
+MIN_POINTS = 4
+
+def pointwiseIndex(left, right, result):
+  """The index that counts the points where a product is one of many at points,
+  or None.
+
+  It is in both operands and in the result, and comes first in each of them,
+  so a loop over it meets no stride. At each point, one of the operands is a
+  vector or a number: a product of two matrices there has a GEMM of its own,
+  which takes several rows at once.
+  """
+  if min(len(left), len(right), len(result)) == 0:
+    return None
+  index = result[0]
+  if left[0] != index or right[0] != index or result.indexSize(index) < MIN_POINTS:
+    return None
+  rows = (set(left) & set(result)) - set(right)
+  columns = (set(right) & set(result)) - set(left)
+  return None if rows and columns else index
+
 class LoopOverGEMM(BinOp):
-  def __init__(self, indices, aTerm, bTerm, m, n, k):
+  def __init__(self, indices, aTerm, bTerm, m, n, k, pointwise=False):
+    """`pointwise`: a product at points (see pointwiseIndex) becomes loops over
+    the points (codegen.log.Pointwise), so it needs no GEMM."""
     super().__init__(aTerm, bTerm)
     self.indices = indices
+    self._pointwise = pointwise and pointwiseIndex(aTerm.indices, bTerm.indices, indices) is not None
     self._m = m
     self._n = n
     self._k = k
@@ -545,7 +575,13 @@ class LoopOverGEMM(BinOp):
     assert len(spps) == 2
     return _productContractionLoGSparsityPattern(self, *spps)
 
+  def pointwise(self):
+    return self._pointwise
+
   def cost(self):
+    if self._pointwise:
+      # neither a stride nor a transpose, whatever the order of the others
+      return LoGCost(0, 0, 0, len(self._m) + len(self._n) + len(self._k))
     A = self.leftTerm().indices
     B = self.rightTerm().indices
     AstrideOne = (A.find(self._m[0]) == 0) if not self._transA else (A.find(self._k[0]) == 0)
@@ -565,19 +601,23 @@ class LoopOverGEMM(BinOp):
   def transB(self):
     return self._transB
 
+  def m(self):
+    return self._m
+
+  def n(self):
+    return self._n
+
+  def k(self):
+    return self._k
+
   def argumentsCompatible(self, layouts):
-    super().argumentsCompatible(layouts)
-    m = self.leftTerm().indices.positions(self._m)
-    k1 = self.leftTerm().indices.positions(self._k)
-    k2 = self.rightTerm().indices.positions(self._k)
-    n = self.rightTerm().indices.positions(self._n)
-    return layouts[0].mayFuse(m) and layouts[0].mayFuse(k1) and layouts[1].mayFuse(k2) and layouts[1].mayFuse(n)
+    from ..ir.tensor import mayFuseGroups
+    return mayFuseGroups(self.leftTerm().indices, (self._m, self._k), layouts[0]) \
+       and mayFuseGroups(self.rightTerm().indices, (self._k, self._n), layouts[1])
 
   def resultCompatible(self, layout):
-    super().resultCompatible(layout)
-    m = self.indices.positions(self._m)
-    n = self.indices.positions(self._n)
-    return layout.mayFuse(m) and layout.mayFuse(n)
+    from ..ir.tensor import mayFuseGroups
+    return mayFuseGroups(self.indices, (self._m, self._n), layout)
 
   @staticmethod
   def indexString(name, fused, indices, transpose=False):
@@ -604,31 +644,6 @@ class LoopOverGEMM(BinOp):
       return False
 
     return True if len(left_indices - right_indices) == 1 else False
-
-class FusedGEMMs(Op):
-  def __init__(self):
-    super().__init__()
-
-  def add(self, node):
-    if isinstance(node, LoopOverGEMM):
-      self._children.append(node)
-    else:
-      raise ValueError(f'expected LoopOverGEMM, received: {type(node)}')
-
-  def get_children(self):
-    return self._children
-
-  def get_child(self, index):
-    return self._children[index]
-
-  def nonZeroFlops(self):
-    nzFlops = 0
-    for child in self._children:
-      nzFlops += child.nonZeroFlops()
-    return nzFlops
-
-  def is_empty(self):
-    return len(self._children) == 0
 
 class IfThenElse(Op):
   def __init__(self, condition, yesTerm, noTerm):

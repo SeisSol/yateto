@@ -1,6 +1,7 @@
 import copy
 from ..common import *
 from .generic import Generic
+from .pointwise import Pointwise
 
 class Description(object):
   def __init__(self,
@@ -12,7 +13,11 @@ class Description(object):
                loopIndices,
                transA,
                transB,
-               prefetchName):
+               prefetchName,
+               pointwise = False,
+               m = None,
+               n = None,
+               k = None):
     self.alpha = alpha
     self.add = add
     self.result = result
@@ -22,6 +27,12 @@ class Description(object):
     self.transA = transA
     self.transB = transB
     self.prefetchName = prefetchName
+    self.pointwise = pointwise
+    #: The index groups the product is formed over -- the free indices of
+    #: each operand, and the ones summed away.
+    self.m = m
+    self.n = n
+    self.k = k
 
     # An index of the loops runs over what all that have it hold something at:
     # an operand can reach further than the other one, or than the result.
@@ -61,4 +72,5 @@ class Description(object):
 
 
 def generator(arch, descr, target, attrs=None):
-  return Generic(arch, descr, target, attrs)
+  pointwise = Pointwise.of(descr) if descr.pointwise else None
+  return pointwise or Generic(arch, descr, target, attrs)

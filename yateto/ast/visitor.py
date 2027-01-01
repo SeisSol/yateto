@@ -90,11 +90,30 @@ class FindTensors(Visitor):
       return {}
     return {node.name(): node.tensor}
 
+class UseDeviceLayouts(Visitor):
+  """Marks every tensor an AST reads to be read as the device holds it.
+
+  For the kernels of a generator that reads device layouts
+  (`ExportGenerator.DEVICE_LAYOUTS`); an occurrence reads the host layout
+  otherwise. Before anything asks a node for its layout, because the layouts
+  of the intermediate results are derived from those of the operands, and the
+  kernel is generated against what those say.
+  """
+
+  def visit_IndexedTensor(self, node):
+    node.onDevice = True
+
 class FindIndexPermutations(Visitor):
+  """`pointwise`: the generator writes the products at points as loops over
+  the points, see ast.node.LoopOverGEMM."""
+
   class Variant(object):
     def __init__(self, cost, choices):
       self._cost = cost
       self._choices = choices
+
+  def __init__(self, pointwise=False):
+    self._pointwise = pointwise
 
   def findVariants(self, node):
     permutationVariants = dict()
@@ -211,7 +230,7 @@ class FindIndexPermutations(Visitor):
       rV = permutationVariants[node.rightTerm()]
       for Aind in sorted(lV):
         for Bind in sorted(rV):
-          log = LoG(node, Aind, Bind, C)
+          log = LoG(node, Aind, Bind, C, self._pointwise)
           if log is not None:
             cost = log.cost() + lV[Aind]._cost + rV[Bind]._cost
             if cost < minCost:

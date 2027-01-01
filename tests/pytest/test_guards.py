@@ -4,12 +4,15 @@ import pytest
 
 from yateto import Tensor
 from yateto.aspp import dense
-from yateto.controlflow.graph import Guard, LiveSet, Variable
+from yateto.controlflow.graph import Guard, LiveSet
+from yateto.description import IndexedTensorDescription
 from yateto.memory import DenseMemoryLayout
 
 
 def var(name, shape=()):
-    return Variable(name, True, DenseMemoryLayout.fromSpp(dense(shape)), dense(shape))
+    return IndexedTensorDescription(name, None,
+                                    DenseMemoryLayout.fromSpp(dense(shape)),
+                                    dense(shape), writable=True)
 
 
 @pytest.fixture
@@ -211,3 +214,9 @@ class TestLiveSet:
         a, b, _ = abc
         live = LiveSet({a: Guard.literal(b, polarity=True)})
         assert (a, Guard.literal(b, polarity=False)) not in live
+
+    def test_sets_differ_by_their_guards(self, abc):
+        a, b, _ = abc
+        assert LiveSet({a: Guard.literal(b)}) == LiveSet({a: Guard.literal(b)})
+        assert LiveSet({a: Guard.literal(b)}) != LiveSet({a: Guard.always()})
+        assert LiveSet({a: Guard.always()}) != LiveSet({a: Guard.always(), b: Guard.always()})

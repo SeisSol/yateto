@@ -17,7 +17,10 @@ import pytest
 
 from yateto import Generator, GeneratorCollection, Scalar, Tensor, simpleParameterSpace
 from yateto.arch import useArchitectureIdentifiedBy
-from yateto.codegen.factory import ExportGenerator
+from yateto import ir
+from yateto.codegen.factory import ExportedStatement, ExportFactory, ExportGenerator
+from yateto.codegen.lowering import lower
+from yateto.guard import Guard
 from yateto.type import Datatype
 
 import yateto.functions as yf
@@ -61,6 +64,22 @@ def export(statements, target='gpu'):
     return collector['it']
 
 
+def emitted(statements, target='gpu'):
+    """The generated kernel source for statements handed to an exporter."""
+    arch = useArchitectureIdentifiedBy('dhsw', 'dsm_86', 'cuda')
+
+    def make(a, attrs=None):
+        return Collector(a, attrs)
+
+    generator = Generator(arch)
+    for i, statement in enumerate(statements):
+        generator.add(f'k{i}', statement, target=target)
+    with tempfile.TemporaryDirectory() as out:
+        generator.generate(out, gemm_cfg=GeneratorCollection([]),
+                           routine_exporters={target: make})
+        return (pathlib.Path(out) / 'kernel.cpp').read_text()
+
+
 @pytest.fixture
 def tensors():
     return {
@@ -97,6 +116,21 @@ class TestExporterRegistration:
         reductions = [op for op in collector.operations if op['type'] == 'reduction']
         assert reductions
         assert all(op['optype'] == 'Add' for op in reductions)
+
+    def test_a_reduction_states_how_far_its_operand_goes(self, tensors):
+        # only the first two rows of C hold anything: a fold that looks at the
+        # storage alone does not learn that the others are zero
+        spp = np.zeros((N, N + 1), dtype=bool)
+        spp[:2, :] = True
+        C = Tensor('C', (N, N + 1), spp=spp)
+        collector = export([tensors['scalar'][''] <= yf.max(C['ij'], 'ij')])
+        reductions = [op for op in collector.operations if op['type'] == 'reduction']
+        assert reductions
+        sizes = {'i': N, 'j': N + 1}
+        for op in reductions:
+            assert op['extents'] == [sizes[index] for index in op['args'][0]['indices']]
+        first = [op for op in reductions if len(op['args'][0]['indices']) == 2]
+        assert first, 'one of the folds reads C itself'
 
 
 class TestRankZeroTensors:
@@ -176,9 +210,11 @@ class TestExportedGuards:
         factory = ExportFactory.__new__(ExportFactory)
         factory.operations = []
         assert factory._handleCondition(Guard.never()) is None
-        factory._emit({'condition': factory._handleCondition(Guard.never())})
+        factory._emit({'condition': factory._handleCondition(Guard.never())},
+                      Guard.never(), None)
         assert factory.operations == []
-        factory._emit({'condition': factory._handleCondition(Guard.always())})
+        factory._emit({'condition': factory._handleCondition(Guard.always())},
+                      Guard.always(), None)
         assert len(factory.operations) == 1
 
     def test_a_rewritten_condition_gets_a_new_version(self, tensors):
@@ -342,6 +378,84 @@ class TestConstantValues:
         C = self._constant()
         collector = export([tensors['out']['ij'] <= C['ik'] * tensors['B']['kj']])
         assert json.loads(json.dumps(collector.kernel)) == collector.kernel
+
+
+class TestExportedAttributes:
+    """What the caller states about a tensor's data reaches the exporter.
+
+    Outside the interface version: every attribute only permits, so an
+    exporter that does not read `attrs` builds the kernel it always built.
+    And present only where a tensor states something, so a kernel whose
+    tensors state nothing is described exactly as before.
+    """
+
+    @staticmethod
+    def _product(star_attrs=None):
+        star = Tensor('star', (N, N), attrs=star_attrs)
+        Q = Tensor('Q', (N, N))
+        out = Tensor('out', (N, N))
+        collector = export([out['ij'] <= Q['ik'] * star['kj']])
+        return collector.kernel, {d['name']: d for d in collector.tensors}
+
+    def test_a_tensor_that_states_nothing_has_no_field(self):
+        _, described = self._product()
+        assert all('attrs' not in d for d in described.values())
+
+    def test_a_claim_reaches_the_tensor_it_is_about(self):
+        _, described = self._product({'temporal': 'invariant'})
+        assert described['star']['attrs'] == {'temporal': 'invariant'}
+        assert 'attrs' not in described['Q']
+        assert 'attrs' not in described['out']
+
+    def test_the_claim_is_the_only_difference(self):
+        # Including the version: ignoring it gets nothing wrong.
+        plain, _ = self._product()
+        claimed, _ = self._product({'temporal': 'invariant'})
+        for tensor in claimed['tensors']:
+            tensor.pop('attrs', None)
+        assert claimed == plain
+        assert claimed['version'] == ExportGenerator.INTERFACE_VERSION
+
+    def test_an_intermediate_result_states_nothing(self):
+        star = Tensor('star', (N, N), attrs={'temporal': 'invariant'})
+        A = Tensor('A', (N, N), attrs={'temporal': 'invariant'})
+        out = Tensor('out', (N, N))
+        collector = export([out['ij'] <= yf.sqrt(A['ik'] * star['kj'])])
+        temporaries = [d for d in collector.tensors if d['flags']['temporary']]
+        assert temporaries, 'the product is computed into a temporary'
+        assert all('attrs' not in d for d in temporaries)
+
+    def test_a_tensor_written_and_read_is_described_alike(self):
+        # The occurrence that writes it is described from the operation's
+        # result, the one that reads it from a variable: both have to say the
+        # same, or the exporter refuses the name.
+        A = Tensor('A', (N, N), attrs={'temporal': 'invariant'})
+        B = Tensor('B', (N, N))
+        out = Tensor('out', (N, N))
+        collector = export([[A['ij'] <= B['ik'] * B['kj'],
+                             out['ij'] <= A['ik'] * B['kj']]])
+        described = [d for d in collector.tensors if d['name'] == 'A']
+        assert [d['attrs'] for d in described] == [{'temporal': 'invariant'}]
+
+    def test_a_named_factor_states_its_own(self):
+        scale = Scalar('scale', attrs={'temporal': 'invariant'})
+        A, out = Tensor('A', (N, N)), Tensor('out', (N, N))
+        collector = export([out['ij'] <= scale * A['ij']])
+        described = {d['name']: d for d in collector.tensors}
+        assert described['scale']['attrs'] == {'temporal': 'invariant'}
+
+    def test_the_claim_survives_a_json_round_trip(self):
+        kernel, _ = self._product({'temporal': 'invariant'})
+        assert json.loads(json.dumps(kernel)) == kernel
+
+    def test_one_name_with_two_claims_is_refused(self):
+        # One name is one declaration on the far side, and it states the
+        # claim once.
+        claimed = Tensor('star', (N, N), attrs={'temporal': 'invariant'})
+        plain = Tensor('star', (N, N))
+        out = Tensor('out', (N, N))
+        with pytest.raises(ValueError, match=r'"star" is used with two different attributes'):
+            export([out['ij'] <= claimed['ik'] * plain['kj']])
 
 
 class TestConflictingOccurrences:
@@ -578,6 +692,19 @@ class TestLayoutOfferings:
     def test_an_offering_for_a_writable_operand_is_refused(self):
         with pytest.raises(ValueError, match='out'):
             self._generate({'out': {'order': [1, 0]}})
+
+    def test_a_format_for_a_buffer_the_caller_fills_is_refused(self):
+        # Until a caller can say it takes one -- a kind of its own, granted
+        # only then -- a buffer the caller fills keeps its own format, whatever
+        # the exporter asks.
+        with pytest.raises(ValueError, match=r'\bB\b.*not a constant'):
+            self._generate({'B': {'blocks': 4}})
+
+    def test_a_kind_this_yateto_does_not_know_is_refused_rather_than_skipped(self):
+        # An attribute only permits and may be skipped; an offering asks, and
+        # granting part of it grants something nobody asked for.
+        with pytest.raises(ValueError, match='scale'):
+            self._generate({'A': {'order': [1, 0], 'scale': [1, 2, 4, 8]}})
 
 
 class TestPreparedConstants:
@@ -1099,32 +1226,6 @@ class TestStorageCoversItsBox:
             assert all(end <= extent for end, extent in zip(ends, storage['shape'])), t['name']
 
 
-class TestAssignmentsToWindows:
-    """What an assignment to a window defines is the box of its result.
-
-    An assignment defines the whole of what it assigns to, with zeros where the
-    value has no entries. For a tensor, an exporter knows how far that is. A
-    window it knows by the box of the result alone, so the box has to name the
-    window, also where the passes over the control flow have put the value
-    there in place of a temporary that reached less.
-    """
-
-    @pytest.mark.parametrize('value', [
-        lambda P: Scalar('s') * P['ij'],
-        lambda P: -P['ij'],
-        lambda P: P['ij'] + P['ij'],
-    ], ids=['scaled', 'negated', 'sum'])
-    def test_the_box_names_the_window(self, tensors, value):
-        t = tensors
-        P = Tensor('P', (N, 1), spp={(1, 0): True})
-        collector = export([t['out']['ij'].subslice('j', 2, 3) <= value(P)])
-        first = collector.operations[0]
-        assert first['linear']['add'] is False
-        assert first['result']['name'] == 'out' and first['result']['sliced']
-        assert first['result']['bbox'] == [[0, 0], [N, 1]]
-        assert first['args'][0]['bbox'] == [[1, 0], [2, 1]]
-
-
 class TestAssignmentsClearWhatTheyLeave:
     """An assignment to an argument clears the rest of it, as the host does.
 
@@ -1326,3 +1427,76 @@ class TestAssignmentsClearWhatTheyLeave:
         Q = self.partial('Q', rows=slice(0, 2), cols=slice(0, 2))
         with pytest.raises(NotImplementedError, match='sparse storage'):
             export([out['ij'] <= P['ik'] * Q['kj']])
+
+
+class TestAssignmentsToWindows:
+    """What an assignment to a window defines is the box of its result.
+
+    An assignment defines the whole of what it assigns to, with zeros where the
+    value has no entries. For a tensor, an exporter knows how far that is. A
+    window it knows by the box of the result alone, so the box has to name the
+    window, also where the passes over the control flow have put the value
+    there in place of a temporary that reached less.
+    """
+
+    @pytest.mark.parametrize('value', [
+        lambda P: Scalar('s') * P['ij'],
+        lambda P: -P['ij'],
+        lambda P: P['ij'] + P['ij'],
+    ], ids=['scaled', 'negated', 'sum'])
+    def test_the_box_names_the_window(self, tensors, value):
+        t = tensors
+        P = Tensor('P', (N, 1), spp={(1, 0): True})
+        collector = export([t['out']['ij'].subslice('j', 2, 3) <= value(P)])
+        first = collector.operations[0]
+        assert first['linear']['add'] is False
+        assert first['result']['name'] == 'out' and first['result']['sliced']
+        assert first['result']['bbox'] == [[0, 0], [N, 1]]
+        assert first['args'][0]['bbox'] == [[1, 0], [2, 1]]
+
+
+class TestExportedRegion:
+    """A statement the exporter takes away still stands in the kernel's region.
+
+    That is what lets the kernel be asked what it touches: the exporter writes
+    the statement into its own output, but which tensors the statement names,
+    and under which guard it runs, are questions about this kernel.
+    """
+
+    @staticmethod
+    def _factory():
+        factory = ExportFactory.__new__(ExportFactory)
+        factory.operations = []
+        factory._target = 'gpu'
+        return factory
+
+    def test_a_statement_stands_in_the_region(self):
+        statement = ir.TensorOp(None, [])
+        region = self._factory()._emit({'condition': []}, Guard.always(), statement)
+        assert list(region) == [statement]
+
+    def test_a_guarded_statement_stands_under_its_guard(self):
+        statement = ir.TensorOp(None, [])
+        guard = Guard.literal('flag')
+        region = self._factory()._emit({'condition': [{}]}, guard, statement)
+        guarded, = region
+        assert isinstance(guarded, ir.If)
+        assert guarded.condition == guard
+        assert list(guarded.region) == [statement]
+
+    def test_one_that_can_never_run_stands_nowhere(self):
+        statement = ir.TensorOp(None, [])
+        region = self._factory()._emit({'condition': None}, Guard.never(), statement)
+        assert len(region) == 0
+
+    def test_what_the_exporter_takes_away_leaves_nothing_behind(self):
+        region = ir.Region([ir.TensorOp(None, [], generator=ExportedStatement)])
+        lower(region, None)
+        assert len(region) == 0
+
+    def test_a_guard_around_nothing_is_not_written(self, tensors):
+        """The statement is gone by the time the region is emitted, so what is
+        left is a test with nothing behind it, and nothing to test for."""
+        source = emitted([yf.assignIf(tensors['flag'][''], tensors['out']['ij'],
+                                      yf.sqrt(tensors['A']['ij']))])
+        assert 'if (' not in source

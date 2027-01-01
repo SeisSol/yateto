@@ -1,16 +1,15 @@
-import contextlib
 import inspect
 import string
 import numpy as np
 from ..ast.indices import BoundingBox, Indices, Range
-from ..ast.node import IndexedTensor
 from ..memory import DenseMemoryLayout, CSCMemoryLayout, PatternMemoryLayout, MemoryLayoutView
 from .. import aspp
-from .common import forLoops, zeroFill, INDEX_PREFIX, TensorDescription, IndexedTensorDescription, BatchedOperationsAux, KernelAttributes, reduceSpp
+from .common import forLoops, INDEX_PREFIX, TensorDescription, IndexedTensorDescription, BatchedOperationsAux, KernelAttributes, isImmediate, reduceSpp
 from . import copyscaleadd, log, fused_gemms, elementwise, reduction, gemm
 from .gemm.generic import Generic as GenericGemm
-from ..type import Datatype, AddressingMode, Scalar, Tensor
-from ..controlflow.graph import Guard
+from ..type import Datatype, AddressingMode, DerivedScalar, RUNTIME, Scalar, Tensor, elementAddressing
+from ..guard import Guard
+from .. import ir
 from ..ops import Add, Mul
 
 def _differences(mine, theirs, path=''):
@@ -26,16 +25,6 @@ def _brief(value, limit=60):
   """A value as it reads in a message: whole where short, cut where not."""
   text = repr(value)
   return text if len(text) <= limit else text[:limit - 3] + '...'
-
-def _indexedTensors(node):
-  """Every occurrence of a tensor in `node`, the node itself included."""
-  if node is None:
-    return
-  if isinstance(node, IndexedTensor):
-    yield node
-    return
-  for child in node:
-    yield from _indexedTensors(child)
 
 class KernelFactory(object):
   def __init__(self, cpp, arch, target, attrs=None, dataCache=None):
@@ -53,72 +42,54 @@ class KernelFactory(object):
     #: member such a call would name only exists when the kernel declares it.
     self._attrs = attrs if attrs is not None else KernelAttributes()
     #: Immediate operands read from memory after all, by name, with the
-    #: operations that could not take them. See `_immediatesFromMemory`.
+    #: operations that could not take them. See `_fromMemory`.
     self.inMemory = dict()
 
-  def create(self, node, *args):
-    method = 'create_' + node.__class__.__name__
+  def create(self, term, result, arguments, *args):
+    """The statement, handed to whichever of these writes its kind."""
+    method = 'create_' + term.kind
     factory = getattr(self, method, self.generic_create)
-    result, arguments = args[0], args[1]
-    with self._immediatesFromMemory(method, node.__class__.__name__,
-                                    node, [result] + list(arguments)):
-      return factory(node, *args)
+    if not self.acceptsImmediate(method, term, arguments):
+      arguments = [self._fromMemory(operand, term) for operand in arguments]
+    if not term.isCopy():
+      # What there is to compute is what the statement states. Its destination
+      # may be read further than that (`IndexedTensorDescription.moved`), but
+      # there it holds zeros.
+      result = result.holding(term.eqspp)
+    return factory(term, result, arguments, *args)
 
-  def assign(self, result, term, condition, add, scalar, routineCache, gemm_cfg):
-    """`simple`, for a statement that is not an operation but a copy."""
-    with self._immediatesFromMemory('simple', 'copy', None, [result, term]):
-      return self.simple(result, term, condition, add, scalar, routineCache, gemm_cfg)
-
-  def acceptsImmediate(self, method, node=None):
+  def acceptsImmediate(self, method, term=None, arguments=()):
     """Whether `method`'s generator can read an operand with no storage.
 
     Two ways to be able to: spell the numbers out where the operand is read,
     or read a buffer of one's own that was filled from them. A generator
     doing neither forms an address for every operand, and an operand
     addressed as `immediate` has none -- so it gets the tensor from memory
-    instead, see `_immediatesFromMemory`.
+    instead, see `_fromMemory`.
 
     No by default, because that is the answer for a generator that has not
     been taught either way.
     """
     return False
 
-  @contextlib.contextmanager
-  def _immediatesFromMemory(self, method, operation, node, variables):
-    """Hands `method` a memory operand for every immediate it cannot take.
+  def _fromMemory(self, operand, term):
+    """The operand of a statement whose generator cannot take an immediate.
 
     The capability is the generator's, so the choice is made here, per
     occurrence: the tensor stated that its numbers may go into the code, and
     this generator reads through an address. So it reads the tensor from
     memory -- the same name, numbers and layout, which is the pool entry --
-    for the length of this one operation, and `inMemory` records it, so that
-    the kernel declares the member, the pool holds the entry and
-    `bindGlobals` binds it.
+    in this one statement, and `inMemory` records it, so that the kernel
+    declares the member, the pool holds the entry and `bindGlobals` binds it.
     """
-    if self.acceptsImmediate(method, node):
-      yield
-      return
-    holders = [occurrence for occurrence in _indexedTensors(node)]
-    holders += [var.viewed() for var in variables if var is not None]
-    swapped = []
-    for holder in holders:
-      tensor = holder.tensor
-      if tensor is None or tensor.isPassedAsArgument():
-        continue
-      self.inMemory.setdefault(tensor.nameWithNamespace(), set()).add(operation)
-      swapped.append((holder, tensor))
-      holder.tensor = tensor.inMemory()
-    try:
-      yield
-    finally:
-      for holder, tensor in reversed(swapped):
-        holder.tensor = tensor
+    if not isImmediate(operand):
+      return operand
+    operation = 'copy' if term.isCopy() else term.kind
+    self.inMemory.setdefault(operand.tensor.nameWithNamespace(), set()).add(operation)
+    return operand.inMemory()
 
-  def generic_create(self, node, *args):
-    raise NotImplementedError
-
-  def simple(self, result, term, condition, add, scalar, routineCache, gemm_cfg):
-    raise NotImplementedError
+  def generic_create(self, term, *args):
+    raise NotImplementedError(f'{type(self).__name__} writes no {term.kind}.')
 
   def temporary(self, bufname, size, datatype, iniZero=False, memory=list()):
     """`size` is an element count of `datatype` (bytes when datatype is None)."""
@@ -155,6 +126,23 @@ class KernelFactory(object):
   def allocateTemporary(self):
     return True
 
+  def optimizes(self):
+    """Whether the kernel this builds is meant to be fast.
+
+    The reference implementation of a unit test is not: it is there to be
+    obviously right, and a pass that rearranged it would be one more thing
+    for the comparison to be wrong about.
+    """
+    return False
+
+  def chain(self, region, gemm_cfg):
+    """Put the statements a backend takes together into one statement.
+
+    Only where there is such a backend, which is a question about what the
+    kernel is generated for and which tools it may use.
+    """
+    return region
+
   def flopReport(self):
     """The arithmetic this factory issued that it has not already counted.
 
@@ -176,16 +164,35 @@ class KernelFactory(object):
     the reads itself may know better than the tensor does -- an order that
     lets the loads be vectorised, say -- and says so here, by tensor name.
 
-    An offering is data: ``{'order': [axis, ...]}`` names the axes fastest
-    first, and nothing else is defined yet. Data rather than a layout,
-    because the one offering need not be in this process, and because what
-    it asks for has to be checked against what the tensor is before it is
-    granted.
+    An offering is data, with one key per kind of request:
+
+    - ``order``: the axes, fastest first;
+    - ``data``: the numbers themselves, arranged as the reads want them, with
+      ``parts`` -- the scalars one element is stored as -- and ``planar`` --
+      whether those parts lie apart rather than side by side -- saying how.
+
+    Data rather than a layout, because the one offering need not be in this
+    process, and because what it asks for has to be checked against what the
+    tensor is before it is granted. It is granted whole or refused by name
+    (`OptimizedKernelGenerator._grantOffering`): an arrangement granted in
+    part is one nobody asked for.
 
     Asked once the kernel is generated, because that is when the answer
     exists. What comes back holds for this kernel alone: another kernel
     reading the same matrix may read it another way, and the pool then holds
     it both ways.
+
+    A further kind gets a key of its own, never a new meaning of one of
+    these, so that a side that does not know it refuses it. The ones in view
+    -- elements held in blocks of several, values scaled by powers of two, a
+    narrower storage type -- are about buffers the caller fills rather than
+    constants yateto fills, which changes who has to agree. Such a kind may
+    only be offered for a tensor whose caller has said it takes it, as an
+    attribute of the tensor (one that permits, see `TensorAttributes`), and a
+    factory must not generate reads of it otherwise: a caller that never says
+    so keeps the format the tensor gives itself. And the caller fills one
+    buffer for every kernel that names it, so unlike the pool it cannot hold
+    two arrangements: the offerings of all those kernels have to agree.
     """
     return {}
 
@@ -222,18 +229,25 @@ class KernelFactory(object):
       raise RuntimeError('unknown compute target')
 
   def _indices(self, var):
-    shape = var.memoryLayout().shape()
+    shape = var.memoryLayout.shape()
     return Indices(string.ascii_lowercase[:len(shape)], shape)
 
-  def _conditional(self, condition, generate):
+  def _conditional(self, condition, statement):
+    """One statement of the kernel, as a region, guarded where it is guarded.
+
+    `statement` is the statement itself, stated over tensors, and stays that
+    way until the region is lowered -- whichever backend has claimed it and
+    whatever that backend makes of it.
+    """
     guard = Guard.coerce(condition)
-    if guard.isAlways():
-      return generate()
     if guard.isNever():
-      return 0
+      return ir.Region()
+    region = statement if isinstance(statement, ir.Region) \
+             else ir.Region([statement])
+    if guard.isAlways():
+      return region
     self._checkGuardIsReadable(guard)
-    with self._cpp.If(f'({guard.ccode()})'):
-      return generate()
+    return ir.Region([ir.If(guard, region)])
 
   def _checkGuardIsReadable(self, guard):
     """A guard emitted here is read on the host, so it has to live there.
@@ -258,7 +272,16 @@ class OptimizedKernelFactory(KernelFactory):
   def __init__(self, cpp, arch, target, attrs=None, dataCache=None):
     super().__init__(cpp, arch, target, attrs, dataCache)
 
-  def acceptsImmediate(self, method, node=None):
+  def optimizes(self):
+    # on a device a statement is a kernel launch, and putting two of them
+    # together is the external generator's business
+    return self._target == 'cpu'
+
+  def chain(self, region, gemm_cfg):
+    return fused_gemms.fuseChains(region, self._arch, gemm_cfg, self._target,
+                                  self._attrs)
+
+  def acceptsImmediate(self, method, term=None, arguments=()):
     """The element-wise generator, and the host GEMM where it can.
 
     The element-wise one already unrolls: a sparse operand has no address
@@ -275,51 +298,48 @@ class OptimizedKernelFactory(KernelFactory):
     if method == 'create_Elementwise':
       # on a device, it is a GEMM, see create_Elementwise
       return self._target == 'cpu'
-    if method == 'create_LoopOverGEMM' and self._target == 'cpu' and node is not None:
-      return self._gemmTakesImmediates(node)
+    if method == 'create_LoopOverGEMM' and self._target == 'cpu' and term is not None:
+      return self._gemmTakesImmediates(term, arguments)
     return False
 
   @staticmethod
-  def _gemmTakesImmediates(node):
-    loopIndices = set(node.loopIndices())
-    immediate = [not operand.viewed().tensor.isPassedAsArgument()
-                 if isinstance(operand.viewed(), IndexedTensor) else False
-                 for operand in (node[0], node[1])]
-    for operand, isImmediate in zip((node[0], node[1]), immediate):
-      if isImmediate and loopIndices & set(operand.indices):
+  def _gemmTakesImmediates(term, arguments):
+    loopIndices = set(term.loopIndices)
+    inTheCode = [isImmediate(operand) for operand in arguments]
+    for operand, immediate in zip(arguments, inTheCode):
+      if immediate and loopIndices & set(operand.indices):
         return False
-      if not isImmediate and any(immediate) and operand.memoryLayout().isSparse():
+      if not immediate and any(inTheCode) and operand.memoryLayout.isSparse():
         return False
     return True
 
-  def create_LoopOverGEMM(self, node, result, arguments, condition, add, scalar, prefetchName, routineCache, gemm_cfg):
+  def create_LoopOverGEMM(self, term, result, arguments, condition, add, scalar, prefetchName, routineCache, gemm_cfg):
     assert len(arguments) == 2
     description = log.Description(
       alpha = scalar,
       add = add,
-      result = IndexedTensorDescription.fromNode(result, node),
-      leftTerm = IndexedTensorDescription.fromNode(arguments[0], node[0]),
-      rightTerm = IndexedTensorDescription.fromNode(arguments[1], node[1]),
-      loopIndices = node.loopIndices(),
-      transA = node.transA(),
-      transB = node.transB(),
-      prefetchName = prefetchName
+      result = result,
+      leftTerm = arguments[0],
+      rightTerm = arguments[1],
+      loopIndices = term.loopIndices,
+      transA = term.transA,
+      transB = term.transB,
+      prefetchName = prefetchName,
+      pointwise = term.pointwise,
+      m = term.groups[0],
+      n = term.groups[1],
+      k = term.groups[2]
     )
     generator = log.generator(self._arch, description, self._target, self._attrs)
-    return self._conditional(condition, lambda: generator.generate(self._cpp, routineCache, gemm_cfg))
+    return self._conditional(condition,
+                             log.tensorOp(description, generator, term.prefetch))
 
-  def create_FusedGEMMs(self, node, result, arguments, condition, add, scalar, prefetchName, routineCache, gemm_cfg):
-    description = fused_gemms.Description(node, result, arguments, add, scalar)
-    generator = fused_gemms.generator(self._arch, description, gemm_cfg, self._target,
-                                      self._attrs)
-    return self._conditional(condition, lambda: generator.generate(self._cpp, routineCache, gemm_cfg))
-
-  def create_Elementwise(self, node, result, arguments, condition, add, scalar, prefetchName, routineCache, gemm_cfg):
+  def create_Elementwise(self, term, result, arguments, condition, add, scalar, prefetchName, routineCache, gemm_cfg):
     if self._target == 'gpu':
-      return self._productAsGemm(node, result, arguments, condition, add, scalar, routineCache, gemm_cfg)
-    return self._elementwise(node, result, arguments, condition, add, scalar, routineCache, gemm_cfg)
+      return self._productAsGemm(term, result, arguments, condition, add, scalar, gemm_cfg)
+    return self._elementwise(term, result, arguments, condition, add, scalar)
 
-  def _productAsGemm(self, node, result, arguments, condition, add, scalar, routineCache, gemm_cfg):
+  def _productAsGemm(self, statement, res, arguments, condition, add, scalar, gemm_cfg):
     """A product on a device, as a GEMM whose contraction has length one.
 
     The device generators here know GEMMs and copy-scale-add, and nothing
@@ -338,15 +358,14 @@ class OptimizedKernelFactory(KernelFactory):
     """
     def refuse(why):
       raise NotImplementedError(
-        f'{node} cannot be generated for the device without an element-wise '
+        f'{statement.rhs()} cannot be generated for the device without an element-wise '
         f'generator: {why}.')
 
-    if node.optype != Mul() or len(node) != 2 or any(t is not None for t in node.termTemplate):
+    if statement.optype != Mul() or len(arguments) != 2 \
+        or any(t is not None for t in statement.termTemplate):
       refuse('only a product of two tensors is a GEMM')
 
-    res = IndexedTensorDescription.fromNode(result, node)
-    left, right = [IndexedTensorDescription.fromNode(argument, term)
-                   for argument, term in zip(arguments, node)]
+    left, right = arguments
     unit = {idx for term in (res, left, right) for idx in term.indices
             if term.indices.indexSize(idx) == 1}
     fixed = {idx: 0 for idx in unit}
@@ -376,7 +395,8 @@ class OptimizedKernelFactory(KernelFactory):
 
     def describe(term, layout, spp):
       return TensorDescription(term.name, layout, spp, term.is_compute_constant,
-                               term.is_temporary, datatype=term.datatype)
+                               term.is_temporary, datatype=term.datatype,
+                               addressing=term.addressing)
 
     def one(term):
       return describe(term, DenseMemoryLayout((1, 1)), aspp.dense((1, 1)))
@@ -440,7 +460,8 @@ class OptimizedKernelFactory(KernelFactory):
     generator = gemm.generator(self._arch, gemmDescr, gemm_cfg, self._target, self._attrs)
     if isinstance(generator, GenericGemm):
       refuse('no device GEMM generator takes its operands')
-    return self._conditional(condition, lambda: generator.generate(self._cpp, routineCache))
+    return self._conditional(condition, ir.TensorOp(
+      res, arguments, alpha=scalar, add=add, generator=generator))
 
   @classmethod
   def _asRow(cls, layout):
@@ -474,47 +495,40 @@ class OptimizedKernelFactory(KernelFactory):
       layout = layout.base
     return all(layout.bbox()[p].start == 0 for p in positions)
 
-  def _elementwise(self, node, result, arguments, condition, add, scalar, routineCache, gemm_cfg):
+  def _elementwise(self, term, result, arguments, condition, add, scalar):
     description = elementwise.Description(
       alpha = scalar,
       add = add,
-      result = IndexedTensorDescription.fromNode(result, node),
-      terms = [IndexedTensorDescription.fromNode(argument, term) for argument, term in zip(arguments, node)],
-      optype = node.optype,
-      termTemplate = node.termTemplate,
-      nodeTermIndices = node.nodeTermIndices,
-      datatype = node.datatype
+      result = result,
+      terms = list(arguments),
+      optype = term.optype,
+      termTemplate = term.termTemplate,
+      nodeTermIndices = term.nodeTermIndices
     )
     generator = elementwise.generator(self._arch, description, self._target)
-    return self._conditional(condition, lambda: generator.generate(self._cpp, routineCache))
+    return self._conditional(condition, elementwise.tensorOp(description, generator))
 
-  def create_Reduction(self, node, result, arguments, condition, add, scalar, prefetchName, routineCache, gemm_cfg):
+  def create_Reduction(self, term, result, arguments, condition, add, scalar, prefetchName, routineCache, gemm_cfg):
     description = reduction.Description(
       alpha = scalar,
       add = add,
-      result = IndexedTensorDescription.fromNode(result, node),
-      term = IndexedTensorDescription.fromNode(arguments[0], node.term()),
-      optype = node.optype,
+      result = result,
+      term = arguments[0],
+      optype = term.optype,
     )
     generator = reduction.generator(self._arch, description, self._target)
-    return self._conditional(condition, lambda: generator.generate(self._cpp, routineCache))
+    return self._conditional(condition, reduction.tensorOp(description, generator))
 
-  def create_Permute(self, node, result, arguments, condition, add, scalar, prefetchName, routineCache, gemm_cfg):
-    result = IndexedTensorDescription.fromNode(result, node)
-    term = IndexedTensorDescription.fromNode(arguments[0], node.term())
-    return self._csa(result, term, condition, add, scalar, routineCache, gemm_cfg)
+  def create_Permute(self, term, result, arguments, condition, add, scalar, prefetchName, routineCache, gemm_cfg):
+    return self._csa(result, arguments[0], condition, add, scalar, gemm_cfg)
 
-  def create_Broadcast(self, node, result, arguments, condition, add, scalar, prefetchName, routineCache, gemm_cfg):
-    result = IndexedTensorDescription.fromNode(result, node)
-    term = IndexedTensorDescription.fromNode(arguments[0], node.term())
-    return self._csa(result, term, condition, add, scalar, routineCache, gemm_cfg)
+  def create_Broadcast(self, term, result, arguments, condition, add, scalar, prefetchName, routineCache, gemm_cfg):
+    return self._csa(result, arguments[0], condition, add, scalar, gemm_cfg)
 
-  def simple(self, result, term, condition, add, scalar, routineCache, gemm_cfg):
-    result = IndexedTensorDescription.fromVar(result, self._indices(result))
-    term = IndexedTensorDescription.fromVar(term, self._indices(term))
-    return self._csa(result, term, condition, add, scalar, routineCache, gemm_cfg)
+  def create_Copy(self, term, result, arguments, condition, add, scalar, prefetchName, routineCache, gemm_cfg):
+    return self._csa(result, arguments[0], condition, add, scalar, gemm_cfg)
 
-  def _csa(self, result, term, condition, add, scalar, routineCache, gemm_cfg):
+  def _csa(self, result, term, condition, add, scalar, gemm_cfg):
     description = copyscaleadd.Description(
       alpha = scalar,
       beta = 1.0 if add else 0.0,
@@ -523,16 +537,17 @@ class OptimizedKernelFactory(KernelFactory):
     )
     generator = copyscaleadd.generator(self._arch, description, gemm_cfg, self._target,
                                        self._attrs)
-    return self._conditional(condition, lambda: generator.generate(self._cpp, routineCache))
+    return self._conditional(condition, copyscaleadd.tensorOp(description, generator))
 
 class UnitTestFactory(KernelFactory):
-  def __init__(self, cpp, arch, nameFun, testFramework):
+  def __init__(self, cpp, arch, nameFun, testFramework, scalarNameFun=lambda scalar: scalar.name()):
     super().__init__(cpp, arch, target='cpu')
     self._name = nameFun
+    self._scalarName = scalarNameFun
     self._rand = 0
     self._testFramework = testFramework
 
-  def acceptsImmediate(self, method, node=None):
+  def acceptsImmediate(self, method, term=None, arguments=()):
     """Always: the reference implementation reads buffers of its own.
 
     The test fills one for every tensor, from the same values, so it can
@@ -542,101 +557,117 @@ class UnitTestFactory(KernelFactory):
     return True
 
   def _formatTerm(self, var, indices):
-    address = var.memoryLayout().addressString(indices)
+    address = var.memoryLayout.addressString(indices)
     return f'{self._name(var)}[{address}]'
 
-  def create_Einsum(self, node, result, arguments, condition, add, scalar, prefetchName, routineCache, gemm_cfg):
-    g = node.indices
-    for child in node:
-      g = g.merged(child.indices - g)
+  def _factor(self, scalar):
+    """The factor as the test spells it, or None where there is none.
+
+    `is None` and 1, not truthiness: a factor of zero is a factor, and the one
+    the kernel applies -- dropping it made the reference compute B for 0 * B.
+    """
+    if isinstance(scalar, Tensor):
+      # one the kernel computes of others has one name everywhere
+      return scalar.name() if isinstance(scalar, DerivedScalar) else self._scalarName(scalar)
+    return None if scalar is None or scalar == 1.0 else str(scalar)
+
+  def _statement(self, result, terms, add, scalar, write):
+    """The statement, and the reference implementation that writes it.
+
+    The loops are this backend's own: they are there to be obviously right,
+    not to be reasoned about. What the statement is, though, is stated like
+    everywhere else, because what the test hands the kernel is read off it.
+    """
+    class Reference:
+      @staticmethod
+      def generate(cpp, routineCache):
+        return write()
+
+    return ir.TensorOp(result, terms, alpha=scalar, add=add, generator=Reference)
+
+  def create_Einsum(self, term, result, arguments, condition, add, scalar, prefetchName, routineCache, gemm_cfg):
+    g = term.indices
+    for operand in arguments:
+      g = g.merged(operand.indices - g)
 
     ranges = {idx: Range(0, g.indexSize(idx)) for idx in g}
 
-    resultTerm = self._formatTerm(result, node.indices)
-    terms = [self._formatTerm(arguments[i], child.indices) for i,child in enumerate(node)]
+    resultTerm = self._formatTerm(result, term.indices)
+    terms = [self._formatTerm(operand, operand.indices) for operand in arguments]
 
-    # `is not None`, not truthiness: a factor of zero is a factor, and the one
-    # the kernel applies -- dropping it made the reference compute B for 0 * B
-    if scalar is not None and scalar != 1.0:
-      terms.insert(0, str(scalar))
-
-    if not add:
-      zeroFill(self._cpp, self._name(result), result.memoryLayout(), result.datatype)
+    factor = self._factor(scalar)
+    if factor is not None:
+      terms.insert(0, factor)
 
     class EinsumBody(object):
       def __call__(s):
         self._cpp(f"{resultTerm} += {' * '.join(terms)};")
         return len(terms)
 
-    return self._conditional(condition, lambda: forLoops(self._cpp, g, ranges, EinsumBody(), pragmaSimd=False))
+    def write():
+      # the zeroing belongs to this statement, so it is written where the
+      # statement is and not where the statement was built
+      if not add:
+        cleared = ir.Region()
+        ir.zero(ir.Builder(cleared),
+                ir.Buffer(self._name(result), result.datatype, result.memoryLayout))
+        ir.CppEmitter(self._cpp).emit(cleared)
+      return forLoops(self._cpp, g, ranges, EinsumBody(), pragmaSimd=False)
 
+    return self._conditional(condition, self._statement(result, arguments, add, scalar, write))
 
-  def create_Permute(self, node, result, arguments, condition, add, scalar, prefetchName, routineCache, gemm_cfg):
-    assert node.indices <= node.term().indices and node.term().indices <= node.indices
-    resultTerm = self._formatTerm(result, node.indices)
-    termTerm = self._formatTerm(arguments[0], node.term().indices)
-    return self._conditional(condition, lambda: self._simpleBody(resultTerm, termTerm, add, scalar, node.indices))
+  def create_Permute(self, term, result, arguments, condition, add, scalar, prefetchName, routineCache, gemm_cfg):
+    assert term.indices <= arguments[0].indices and arguments[0].indices <= term.indices
+    return self.create_Copy(term, result, arguments, condition, add, scalar, prefetchName, routineCache, gemm_cfg)
 
-  def create_Broadcast(self, node, result, arguments, condition, add, scalar, prefetchName, routineCache, gemm_cfg):
-    assert node.term().indices <= node.indices
-    resultTerm = self._formatTerm(result, node.indices)
-    termTerm = self._formatTerm(arguments[0], node.term().indices)
-    return self._conditional(condition, lambda: self._simpleBody(resultTerm, termTerm, add, scalar, node.indices))
+  def create_Broadcast(self, term, result, arguments, condition, add, scalar, prefetchName, routineCache, gemm_cfg):
+    assert arguments[0].indices <= term.indices
+    return self.create_Copy(term, result, arguments, condition, add, scalar, prefetchName, routineCache, gemm_cfg)
 
-  def create_Elementwise(self, node, result, arguments, condition, add, scalar, prefetchName, routineCache, gemm_cfg):
-    # the loops below run over node.indices, so the address strings have to be
+  def create_Copy(self, term, result, arguments, condition, add, scalar, prefetchName, routineCache, gemm_cfg):
+    resultTerm = self._formatTerm(result, term.indices)
+    termTerm = self._formatTerm(arguments[0], arguments[0].indices)
+    return self._conditional(condition, self._statement(
+      result, arguments, add, scalar,
+      lambda: self._simpleBody(resultTerm, termTerm, add, scalar, term.indices)))
+
+  def create_Elementwise(self, term, result, arguments, condition, add, scalar, prefetchName, routineCache, gemm_cfg):
+    # the loops below run over term.indices, so the address strings have to be
     # built from those very indices
-    resultTerm = self._formatTerm(result, node.indices)
+    resultTerm = self._formatTerm(result, term.indices)
 
-    argTerms = [self._formatTerm(argument, term.indices) for argument, term in zip(arguments, node)]
-    termTerm = node.optype.callstrAs(node.datatype, *node.fillTerms(argTerms))
+    argTerms = [self._formatTerm(operand, operand.indices) for operand in arguments]
+    termTerm = term.optype.callstrAs(term.datatype, *term.fillTerms(argTerms))
 
-    return self._conditional(condition, lambda: self._simpleBody(resultTerm, termTerm, add, scalar, node.indices))
+    return self._conditional(condition, self._statement(
+      result, arguments, add, scalar,
+      lambda: self._simpleBody(resultTerm, termTerm, add, scalar, term.indices)))
 
-  def create_Accumulate(self, node, result, arguments, condition, add, scalar, prefetchName, routineCache, gemm_cfg):
-    resultTerm = self._formatTerm(result, node.indices)
-
-    argTerms = [self._formatTerm(argument, term.indices) for argument, term in zip(arguments, node)]
-    termTerm = argTerms[0]
-    for argTerm in argTerms[1:]:
-      termTerm = node.optype.callstr(termTerm, argTerm)
-
-    return self._conditional(condition, lambda: self._simpleBody(resultTerm, termTerm, add, scalar, node.indices))
-
-  def create_Reduction(self, node, result, arguments, condition, add, scalar, prefetchName, routineCache, gemm_cfg):
-    resultTerm = self._formatTerm(result, node.indices)
-    termTerm = self._formatTerm(arguments[0], node.term().indices)
-    datatype = node.datatype
+  def create_Reduction(self, term, result, arguments, condition, add, scalar, prefetchName, routineCache, gemm_cfg):
+    resultTerm = self._formatTerm(result, term.indices)
+    termTerm = self._formatTerm(arguments[0], arguments[0].indices)
+    datatype = term.datatype
 
     # the reference implementation folds the reduced index explicitly
     def body():
-      sumIndex = node.sumIndexName()
-      size = node.term().indices.indexSize(sumIndex)
+      sumIndex = term.sumIndex
+      size = arguments[0].indices.indexSize(sumIndex)
       accumulator = '_acc'
-      init = f'{datatype.ctype()} {accumulator} = {node.optype.neutralLiteral(datatype)};'
-      inner = f'{accumulator} = {node.optype.callstr(accumulator, termTerm)};'
-      return self._simpleBody(resultTerm, accumulator, add, scalar, node.indices,
+      init = f'{datatype.ctype()} {accumulator} = {term.optype.neutralLiteral(datatype)};'
+      inner = f'{accumulator} = {term.optype.callstr(accumulator, termTerm)};'
+      return self._simpleBody(resultTerm, accumulator, add, scalar, term.indices,
                               reduceIdx=(sumIndex, size, init, inner))
 
-    return self._conditional(condition, body)
-
-  def create_IfThenElse(self, node, result, arguments, condition, add, scalar, prefetchName, routineCache, gemm_cfg):
-    resultTerm = self._formatTerm(result, node.indices)
-    yesTerm = self._formatTerm(arguments[0], node.yesTerm().indices)
-    noTerm = self._formatTerm(arguments[1], node.noTerm().indices)
-    conditionTerm = self._formatTerm(arguments[2], node.condition().indices)
-
-    termTerm = f'(({conditionTerm}) ? ({yesTerm}) : ({noTerm}))'
-
-    return self._conditional(condition, lambda: self._simpleBody(resultTerm, termTerm, add, scalar, node.indices))
+    return self._conditional(condition, self._statement(result, arguments, add, scalar, body))
 
   def _simpleBody(self, resultTerm, termTerm, add, scalar, indices, reduceIdx = None):
     ranges = {idx: Range(0, indices.indexSize(idx)) for idx in indices}
 
-    if scalar is not None and scalar != 1.0:
+    factor = self._factor(scalar)
+    if factor is not None:
       # parenthesised: `*` binds tighter than the operators an operation may
       # spell itself with, so the factor would otherwise land on one operand
-      termTerm = f'{scalar} * ({termTerm})'
+      termTerm = f'{factor} * ({termTerm})'
 
     assign = '+=' if add else '='
 
@@ -657,14 +688,6 @@ class UnitTestFactory(KernelFactory):
 
     return forLoops(self._cpp, indices, ranges, AssignBody(), pragmaSimd=False)
 
-  def simple(self, result, term, condition, add, scalar, routineCache, gemm_cfg):
-    g = self._indices(result)
-
-    resultTerm = self._formatTerm(result, g)
-    termTerm = self._formatTerm(term, g)
-
-    return self._conditional(condition, lambda: self._simpleBody(resultTerm, termTerm, add, scalar, g))
-
   def compare(self, ref, target, epsMult = 100.0):
     g = self._indices(ref)
     refTerm = self._formatTerm(ref, g)
@@ -678,7 +701,7 @@ class UnitTestFactory(KernelFactory):
         self._cpp( 'refNorm += ref * ref;' )
         return 0
 
-    targetBBox = target.memoryLayout().bbox()
+    targetBBox = target.memoryLayout.bbox()
     ranges = {idx: Range(targetBBox[i].start, min(targetBBox[i].stop, g.indexSize(idx))) for i,idx in enumerate(g)}
     with self._cpp.AnonymousScope():
       self._cpp('double error = 0.0;')
@@ -746,13 +769,22 @@ class UnitTestFactory(KernelFactory):
     _, hi = datatype.limits()
     return maxValue if hi is None else min(maxValue, int(hi))
 
+  #: The step from one entry to the next in the filling pattern, which goes
+  #: through all values before it repeats one: it is coprime to the number of
+  #: them. A step of one would fill a tensor with a ramp, a sum of a few smooth
+  #: vectors along every axis, which an operator may well map to exactly zero --
+  #: four derivatives of a polynomial whose Bernstein coefficients are a ramp
+  #: do. What the kernel and the reference then leave is their rounding, and the
+  #: relative error of the one against the other is of order one.
+  VALUE_STEP = 197
+
   def _value(self, datatype, offset, span, scale):
     """The value the entry at `offset` is filled with, as a Python value."""
     if datatype.isBool():
       # alternate, so that both branches of a guard get exercised; a pattern
       # that is never zero would be all-true
       return ((offset + self._rand) % 2) == 0
-    value = float((offset + self._rand) % span) + 1.0
+    value = float((offset + self._rand) % span * self.VALUE_STEP % span) + 1.0
     if datatype.isFloat():
       # Keep the magnitude at or below one. A chain of contractions multiplies
       # the operand magnitude once per factor, while the reference is compared
@@ -766,14 +798,69 @@ class UnitTestFactory(KernelFactory):
     ctype = datatype.ctype()
     if datatype.isBool():
       return f'(({offsetVar} + {self._rand}) % 2) == 0'
-    value = f'static_cast<{ctype}>(({offsetVar} + {self._rand}) % {span} + 1)'
+    value = (f'static_cast<{ctype}>(({offsetVar} + {self._rand}) % {span} '
+             f'* {self.VALUE_STEP} % {span} + 1)')
     if datatype.isFloat():
       return f'{value} * static_cast<{ctype}>({scale})'
     return value
 
 class ExportGenerator:
+  """A code generator outside yateto, which gets each kernel as data.
+
+  `INTERFACE_VERSION` counts what an exporter has to understand. Some things
+  travel outside it, because an exporter that ignores them gets nothing
+  wrong:
+
+  - what an exporter answers -- `layout_offerings`, `flop_report` -- which it
+    may leave unanswered, and yateto then does without (see
+    `ExportFactory.layoutOfferings`);
+  - a tensor's `attrs`: what the caller states about its data
+    (`TensorAttributes`), present only where it states something. Every
+    attribute in there permits an optimization and asks for none -- `temporal:
+    'invariant'` permits computing what depends on such data alone once,
+    ahead of the time loop -- so an exporter that does not read one builds the
+    kernel it built before, which is correct. Being among `attrs` is what
+    lists a key as safe to ignore: a reader skips the ones it does not know.
+  - what an exporter declares about itself -- `DEVICE_LAYOUTS`, and with it
+    the device layout rule it states (`device_layout_rule`) -- which an
+    exporter that predates them does not declare, and yateto then treats it
+    as it treated every exporter before. A rule is only followed by a build
+    that opts into it, and its layouts reach the exporter in the fields every
+    layout does; a stride the rule makes differ from the stored size of an
+    element is stated in `binding`.
+  - a reduction's `extents` -- how far the indices of its operand go, in the
+    order of the operand's `indices`. An operand's shape and box are the ones
+    of its storage, which may leave out entries that are zero in every
+    element. A sum misses nothing there, but a minimum, a maximum or a
+    product does: with `extents` an exporter knows that there are such
+    entries. One that reads no `extents` folds what is stored, as every
+    exporter did before.
+
+  An attribute that changes what the stored numbers *mean* -- a scale, a
+  storage precision, an inner layout -- cannot travel that way, since an
+  exporter ignoring it computes with the wrong numbers. It gets a field of its
+  own and raises `INTERFACE_VERSION`, as every such field has: an exporter
+  that does not speak the new version is refused before it sees a kernel, and
+  one that speaks it but cannot honor the field for some tensor refuses that
+  tensor by name rather than builds around it.
+  """
+
   #: What this yateto sends, raised whenever a field is added that an
   #: exporter ignoring it would get *wrong* rather than merely miss.
+  #:
+  #: 8: a tensor states its `binding`: where an element's data is, in numbers
+  #:    the formula leaves at its default. `null` for a tensor whose formula
+  #:    names no element (`'&'`, `''`, `null`); otherwise `stride` (null: the
+  #:    stored size of one element, a number, or `'runtime'`), `offset` (a
+  #:    number, added to the run-time `extraOffset`), `slots` and `slot` (a
+  #:    number, or `'runtime'` for the slot). `'runtime'` is a kernel
+  #:    argument, which the kernel struct has a member for (`stride_<name>`,
+  #:    `slot_<name>`). Two formulas are new, `'i*N+o&'` (indexed) and
+  #:    `'i*K+k&+o&'` (indexed pointer), over one index list per launch,
+  #:    `elementIndices`, as long as the launch has elements. An exporter
+  #:    ignoring the field reads a strided operand with a stride of its own
+  #:    at the element size -- another element's data -- and has no reading
+  #:    at all for an indexed one.
   #:
   #: 7: a tensor states its `residence`: `memory`, `argument` or `code`.
   #:    `code` means its data is nowhere at run time -- the exporter writes
@@ -812,7 +899,32 @@ class ExportGenerator:
   #:    runs every operation over the whole storage; for an assignment that
   #:    writes over entries the operation was never meant to touch. Sparse
   #:    layouts are also described now, by their entries, rather than refused.
-  INTERFACE_VERSION = 7
+  INTERFACE_VERSION = 8
+
+  #: The oldest version a kernel is still sent in, to an exporter that speaks
+  #: no newer one. What version 8 added, a kernel may well make no use of: a
+  #: binding that is the default everywhere is what version 7 has no word for
+  #: because it knew no other. Such a kernel is sent as version 7 had it. One
+  #: that states a binding is refused, by the name of the tensor.
+  OLDEST_VERSION = 7
+
+  #: Whether the kernels this exporter generates for the device read the
+  #: tensors as the device holds them (`Tensor.deviceLayout`) rather than as
+  #: the host does (`Tensor.memoryLayout`).
+  #:
+  #: The description of a kernel states the layouts the kernel is generated
+  #: against -- `storage`, `alignment`, `binding` -- so an exporter that reads
+  #: device layouts reads them where it reads every layout, and needs no field
+  #: of its own: hence no version. What it takes on is the agreement that the
+  #: device holds the data that way, which is why it is declared rather than
+  #: assumed. One that does not declare it gets the host layouts, which is
+  #: what every exporter got before a tensor had two; so do the kernels for
+  #: the host, whoever generates them, and those for the device that yateto
+  #: generates itself.
+  #:
+  #: Read off what is registered (`ExportFactory.readsDeviceLayouts`), before
+  #: any kernel is handed over.
+  DEVICE_LAYOUTS = False
 
   def __init__(self, arch, attrs=None):
     self.arch = arch
@@ -830,8 +942,22 @@ class ExportGenerator:
     """
     pass
 
+class ExportedStatement:
+  """A statement the exporter takes away.
+
+  It goes into whatever the exporter produces and not into this kernel, so
+  once the region is lowered there is nothing standing in its place. Until
+  then the statement stands there like any other, which is what lets the
+  kernel be asked what it touches.
+  """
+
+  @staticmethod
+  def lower():
+    return ir.Region()
+
+
 class ExportFactory(KernelFactory):
-  def acceptsImmediate(self, method, node=None):
+  def acceptsImmediate(self, method, term=None, arguments=()):
     """Always: the description states the values, so the far side decides.
 
     Whether it can materialise them is its own question and it is asked
@@ -873,16 +999,71 @@ class ExportFactory(KernelFactory):
     # An exporter that predates the field speaks the first one. A newer
     # exporter is fine -- the fields it knows and this yateto does not send
     # simply do not appear -- but an older one drops the ones it needs.
-    spoken = getattr(exporter, 'INTERFACE_VERSION', 1)
-    if spoken < ExportGenerator.INTERFACE_VERSION:
+    # Whether a kernel needs what came after the oldest version sent is seen
+    # once it is described (`post_generate`).
+    if ExportFactory._spoken(exporter) < ExportGenerator.OLDEST_VERSION:
       raise RuntimeError(
-        f'routine exporter {exporter.__class__.__name__} speaks interface '
-        f'version {spoken}, this yateto sends '
-        f'{ExportGenerator.INTERFACE_VERSION}. See the changelog on '
+        f'{ExportFactory._speaks(exporter)}, this yateto sends '
+        f'{ExportGenerator.INTERFACE_VERSION}, and nothing before '
+        f'{ExportGenerator.OLDEST_VERSION}. See the changelog on '
         f'ExportGenerator for what each version added and what an exporter '
         f'ignoring it gets wrong. Update the exporter rather than this check.')
 
     return exporter
+
+  @staticmethod
+  def _spoken(exporter):
+    return getattr(exporter, 'INTERFACE_VERSION', 1)
+
+  @staticmethod
+  def _speaks(exporter):
+    return (f'routine exporter {exporter.__class__.__name__} speaks interface '
+            f'version {ExportFactory._spoken(exporter)}')
+
+  @staticmethod
+  def readsDeviceLayouts(generator):
+    """Whether the kernels `generator` exports read the tensors' device
+    layouts (`ExportGenerator.DEVICE_LAYOUTS`).
+
+    Asked of what is registered rather than of an exporter it makes, unlike
+    the version: the layouts a kernel reads are settled when its ASTs are
+    optimized, before any exporter is made. An exporter class answers for
+    its instances; a factory function says so by carrying the attribute
+    itself, and one that does not carry it reads the host layouts. Nothing
+    registered, nothing read. Only `True` declares it, not whatever is
+    truthy: a stand-in that answers every attribute would otherwise.
+    """
+    return generator is not None and getattr(generator, 'DEVICE_LAYOUTS', False) is True
+
+  @staticmethod
+  def layoutRuleOf(generator, arch):
+    """The device layout rule `generator` states for `arch` (`LayoutRule`),
+    or None.
+
+    Stated through `device_layout_rule(arch)`, a mapping with `columns` and
+    `base` in bytes, beside `DEVICE_LAYOUTS`; asked of what is registered, as
+    that is. An exporter that does not read device layouts states none, and
+    neither does one without the method or one whose method answers None. A
+    mapping with a key this yateto does not know is refused by name rather
+    than read in part.
+
+    Stating a rule does not make a build follow it: a build opts in by
+    handing the rule to its architecture (`Architecture.setLayoutRule`).
+    """
+    if not ExportFactory.readsDeviceLayouts(generator):
+      return None
+    state = getattr(generator, 'device_layout_rule', None)
+    if state is None:
+      return None
+    stated = state(arch)
+    if stated is None:
+      return None
+    from ..arch import LayoutRule
+    try:
+      return LayoutRule.fromDict(stated)
+    except ValueError as error:
+      raise ValueError(f'{getattr(generator, "__name__", generator)} states a device layout '
+                       f'rule yateto cannot read: {error}') from None
 
   def __init__(self, generator, cpp, arch, target, attrs=None, dataCache=None):
     super().__init__(cpp, arch, target, attrs, dataCache)
@@ -921,6 +1102,12 @@ class ExportFactory(KernelFactory):
     tensor gives itself, which is what every exporter got before there was
     anywhere to say otherwise. A missing answer is therefore not a dropped
     field but no request, and that degrades to the right thing.
+
+    The kinds of request are those `KernelFactory.layoutOfferings` lists. The
+    direction is the reverse of a tensor's `attrs`, and so is the rule: an
+    attribute only permits, so a reader may skip one it does not know, while
+    an offering asks for something, so a kind this yateto does not know is
+    refused by name rather than skipped.
     """
     offer = getattr(self.generator, 'layout_offerings', None)
     if offer is None:
@@ -935,63 +1122,141 @@ class ExportFactory(KernelFactory):
     return offerings
 
   def post_generate(self, routine_cache):
-    self.generator.add_kernel({
+    description = {
       'version': ExportGenerator.INTERFACE_VERSION,
       # dict order is insertion order, and a tensor is inserted the first
       # time an operation names it, so this is the order they are met in
       'tensors': list(self.tensors.values()),
       'operations': self.operations,
-    })
+    }
+    if self._spoken(self.generator) < ExportGenerator.INTERFACE_VERSION:
+      description = self._inVersionSeven(description)
+    self.generator.add_kernel(description)
     self.generator.generate(self._cpp, routine_cache)
 
-  def _emit(self, description):
+  #: What a tensor states whose formula says all there is to know.
+  DEFAULT_BINDING = {'stride': None, 'offset': 0, 'slots': 1, 'slot': 0}
+
+  def _inVersionSeven(self, description):
+    """The same kernel, for an exporter that does not know of bindings."""
+    tensors = []
+    for tensor in description['tensors']:
+      # an index list is a formula of version 8 also where its numbers are the default
+      indexed = (tensor['addressing'] or '').startswith('i')
+      if indexed or tensor['binding'] not in (None, self.DEFAULT_BINDING):
+        raise RuntimeError(
+          f'{self._speaks(self.generator)}, which has no word for where '
+          f'{tensor["name"]} is: at {tensor["addressing"]!r} with '
+          f'{tensor["binding"]}. That takes version 8.')
+      tensors.append({key: value for key, value in tensor.items() if key != 'binding'})
+    return {**description, 'version': 7, 'tensors': tensors}
+
+  def _send(self, description):
+    """Hand an operation over, unless it can never run.
+
+    The C++ factory emits no action for a guard that can never hold either,
+    and an operation the receiving side cannot tell from an unguarded one --
+    both `None` and `[]` are falsy -- would run always.
+    """
     if description['condition'] is None:
-      # a guard that can never hold: the C++ factory emits no action for one
-      # either, and an operation the receiving side cannot tell from an
-      # unguarded one -- both `None` and `[]` are falsy -- would run always
-      return 0
+      return False
     self.operations.append(description)
-    # The flop count used to come back from here and be added to the
-    # kernel's `hwFlops`. Nothing is built yet at this point, so there is
-    # nothing to count; the exporter that cared already returned zero.
-    return 0
+    return True
+
+  def _emit(self, description, condition, statement):
+    # There is no flop count here: nothing is built yet at this point, so
+    # there is nothing to count. The exporter that cares reports what it
+    # issued (`flopReport`).
+    if not self._send(description):
+      return ir.Region()
+    return self._conditional(condition, statement)
+
+  def _checkGuardIsReadable(self, guard):
+    """Nothing is decided here.
+
+    The guard is handed over as data and read by whoever generates the
+    statement from it, wherever that is. Whether this generator could read it
+    on the host is not a question about the statement.
+    """
 
   def allocateTemporary(self):
     return False
-
-  def _nodeTensor(self, tensor, node):
-    return self._handleTensorDesc(IndexedTensorDescription.fromNode(tensor, node))
 
   def _varTensor(self, var, indices):
     return self._handleTensorDesc(IndexedTensorDescription.fromVar(var, indices))
 
   def _handleAddressing(self, desc):
-    if desc.addressing is None:
-      addressing = BatchedOperationsAux.deduce_addresing(desc)
-    else:
-      addressing = desc.addressing
+    # Asked of the mode, not compared against it: a mode with parameters is
+    # never equal to the bare one, and the parameters go out in `binding`.
+    mode = BatchedOperationsAux.deduce_addresing(desc).mode
 
     # & == deref
     # n == current element
-    # N == element size
-    # o == extraOffset
+    # N == element size: the stride (binding.stride; the stored size of one
+    #      element where that is null)
+    # o == extraOffset (plus binding.offset, known when generating)
+    # i == the current element's entry in the launch's index list
+    # K == pointers per entry (binding.slots)
+    # k == which of them (binding.slot)
     # *,+ == default add and mul
     # read left to right
-    if addressing == AddressingMode.DIRECT:
+    if mode == AddressingMode.DIRECT:
       return '&'
-    elif addressing == AddressingMode.STRIDED:
+    elif mode == AddressingMode.STRIDED:
       return 'n*N+o&'
-    elif addressing == AddressingMode.INDIRECT:
+    elif mode == AddressingMode.INDIRECT:
       return 'n&+o&'
-    elif addressing == AddressingMode.SCALAR:
+    elif mode == AddressingMode.INDEXED:
+      return 'i*N+o&'
+    elif mode == AddressingMode.INDEXED_POINTER:
+      return 'i*K+k&+o&'
+    elif mode == AddressingMode.SCALAR:
       return ''
-    elif not addressing.isPassedAsArgument():
+    elif not mode.isPassedAsArgument():
       # There is no parameter to start from, so there is no formula. `null`
       # rather than the empty string: the empty string is a formula, the one
       # that says the parameter is the value.
       return None
 
-    raise NotImplementedError(addressing)
+    raise NotImplementedError(mode)
+
+  @staticmethod
+  def _binding(desc):
+    """Where an element's data is, in the numbers the formula leaves at its
+    default; `None` for a tensor whose formula names no element.
+
+    Every key, with its default where it does not apply, so that the far side
+    reads one shape for every mode rather than a different one per formula.
+    `'runtime'` is a kernel argument: the struct has a member for it.
+
+    The default stride is the stored size of one element, which the far side
+    reads off the storage the description states -- the box, or the entries.
+    Under a device layout rule an element's storage is rounded up past that
+    (`MemoryLayout.roundsElements`), and the stride is then stated, as the
+    number it is.
+    """
+    element = elementAddressing(BatchedOperationsAux.deduce_addresing(desc))
+    if element is None:
+      return None
+    stride = element.stride
+    if stride is None and element.mode in (AddressingMode.STRIDED, AddressingMode.INDEXED):
+      storage = ExportFactory._storageOf(desc.memoryLayout)
+      if storage.roundsElements():
+        stride = int(storage.requiredReals())
+    spelled = lambda value: str(RUNTIME) if value is RUNTIME else value
+    return {
+      'stride': spelled(stride),
+      'offset': element.offset,
+      'slots': element.slots,
+      'slot': spelled(element.slot),
+    }
+
+  @staticmethod
+  def _storageOf(memoryLayout):
+    """The layout of the storage a view, or a view of a view, is a window into."""
+    while isinstance(memoryLayout, MemoryLayoutView):
+      memoryLayout = memoryLayout.base
+    return memoryLayout.storage()
 
   @staticmethod
   def _residence(desc):
@@ -1068,6 +1333,7 @@ class ExportFactory(KernelFactory):
     tensor = {
       'name': tensorIndexed.name,
       'addressing': self._handleAddressing(tensorIndexed),
+      'binding': self._binding(tensorIndexed),
       'residence': self._residence(tensorIndexed),
       #'eqspp': spp,
       'datatype': str(tensorIndexed.datatype),
@@ -1085,9 +1351,22 @@ class ExportFactory(KernelFactory):
         'constant': tensorIndexed.is_compute_constant
       }
     }
+    tensor.update(self._attributes(tensorIndexed.attrs))
 
     return self._handleTensor(tensor, tensorIndexed.indices,
                               self._logicalBox(tensorIndexed), offset, sliced)
+
+  @staticmethod
+  def _attributes(attrs):
+    """The `attrs` field of a tensor: what the caller states about its data.
+
+    Present only where the tensor states something. No attribute is no
+    claim, and a description that carries none is the one an exporter got
+    before there was the field -- so recording one before and after compares
+    equal, and nothing reads a key it did not ask for.
+    """
+    stated = attrs.as_dict() if attrs is not None else {}
+    return {'attrs': stated} if stated else {}
 
   @classmethod
   def _values(cls, values):
@@ -1191,7 +1470,7 @@ class ExportFactory(KernelFactory):
     An operation runs over the box of the equivalent sparsity pattern of its
     result (see `_logicalBox`), and an exporter writes that box and nothing
     else. The host writes more: before it computes, it clears every address of
-    the result that the box leaves out (`zeroFill`), so that whoever reads the
+    the result that the box leaves out (`ir.zero`), so that whoever reads the
     tensor afterwards finds the zeros the assignment means there -- the
     caller, or a later operation whose box reaches past this one. These are
     the entries of that rest that a reader can reach, in the coordinates of
@@ -1253,8 +1532,8 @@ class ExportFactory(KernelFactory):
           f'entries of a sparse storage alone.')
     return []
 
-  def _result(self, var, desc, add, condition):
-    """The occurrence of the result `var` of an operation, described by `desc`.
+  def _result(self, desc, add, condition):
+    """The occurrence of the result of an operation, described by `desc`.
 
     For an assignment, after the zeros it owes outside the box it writes
     (`_clearUnwritten`), as the host clears before it computes.
@@ -1262,7 +1541,7 @@ class ExportFactory(KernelFactory):
     ref = self._handleTensorDesc(desc)
     if not add:
       # the pattern the tensor declares, which a view takes in its window
-      tensor = getattr(var.viewed(), 'tensor', None)
+      tensor = desc.viewed().tensor
       self._clearUnwritten(desc, ref, condition, tensor.spp() if tensor is not None else None)
     if desc.is_temporary:
       self._recordWritten(ref)
@@ -1317,7 +1596,7 @@ class ExportFactory(KernelFactory):
     they land in the same slice.
     """
     for box in self._owedZeros(desc, ref, declared):
-      self._emit({
+      self._send({
         'type': 'multilinear',
         'result': dict(ref, bbox=[self._ints(start for start, _ in box),
                                   self._ints(stop for _, stop in box)]),
@@ -1339,6 +1618,7 @@ class ExportFactory(KernelFactory):
       tensor = {
         'name': name,
         'addressing': '',
+        'binding': None,
         'residence': 'argument',
         'datatype': str(self._arch.datatype),
         'storage': {
@@ -1357,6 +1637,7 @@ class ExportFactory(KernelFactory):
       tensor = {
         'name': scalar.name(),
         'addressing': '',
+        'binding': None,
         'residence': 'argument',
         'datatype': str(scalar.getDatatype(self._arch)),
         'storage': {
@@ -1371,6 +1652,7 @@ class ExportFactory(KernelFactory):
           'constant': True
         }
       }
+      tensor.update(self._attributes(scalar.attributes()))
     else:
       assert False
 
@@ -1444,66 +1726,82 @@ class ExportFactory(KernelFactory):
       'negated': not polarity,
     } for var, version, polarity in guard.literals()]
 
-  def create_Elementwise(self, node, result, arguments, condition, add, scalar, prefetchName, routineCache, gemm_cfg):
-    result = self._result(result, IndexedTensorDescription.fromNode(result, node), add, condition)
-    preArgs = [self._nodeTensor(argument, term) for argument, term in zip(arguments, node)]
+  def create_Elementwise(self, term, result, arguments, condition, add, scalar, prefetchName, routineCache, gemm_cfg):
+    dest = self._result(result, add, condition)
+    operands = [self._handleTensorDesc(operand) for operand in arguments]
     # immediate (non-Node) operands have to be exported as scalars, not raw values
     args = [arg if isinstance(arg, dict) else self._scalarTensor(arg)
-            for arg in node.fillTerms(preArgs)]
+            for arg in term.fillTerms(operands)]
 
     description = {
       'type': 'elementwise',
-      'result': result,
+      'result': dest,
       'args': args,
       'condition': self._handleCondition(condition),
       'linear': {
         'alpha': self._scalarTensor(scalar),
-        'add': self._addMask(result, add),
+        'add': self._addMask(dest, add),
       },
-      'optype': str(node.optype)
+      'optype': str(term.optype)
     }
-    return self._emit(description)
+    return self._emit(description, condition,
+                      self._statement(result, term.fillTerms(arguments), add, scalar))
 
-  def create_Reduction(self, node, result, arguments, condition, add, scalar, prefetchName, routineCache, gemm_cfg):
+  def create_Reduction(self, term, result, arguments, condition, add, scalar, prefetchName, routineCache, gemm_cfg):
     assert len(arguments) == 1
-    result = self._result(result, IndexedTensorDescription.fromNode(result, node), add, condition)
-    argnodes = [self._nodeTensor(arguments[0], node.term())]
+    dest = self._result(result, add, condition)
+    args = [self._handleTensorDesc(arguments[0])]
 
+    indices = arguments[0].indices
     description = {
       'type': 'reduction',
-      'result': result,
-      'args': argnodes,
+      'result': dest,
+      'args': args,
+      # how far the operand's indices go, in the order of its `indices`
+      'extents': [int(indices.indexSize(index)) for index in indices],
       'condition': self._handleCondition(condition),
       'linear': {
         'alpha': self._scalarTensor(scalar),
-        'add': self._addMask(result, add),
+        'add': self._addMask(dest, add),
       },
-      'optype': str(node.optype)
+      'optype': str(term.optype)
     }
-    return self._emit(description)
+    return self._emit(description, condition,
+                      self._statement(result, arguments, add, scalar))
 
-  def create_LoopOverGEMM(self, node, result, arguments, condition, add, scalar, prefetchName, routineCache, gemm_cfg):
+  def create_LoopOverGEMM(self, term, result, arguments, condition, add, scalar, prefetchName, routineCache, gemm_cfg):
     assert len(arguments) == 2
     # NOTE: no transposition flags. Which axis of an operand goes where is
     #       already in `target`, and a flag saying it again could disagree.
-    argnodes = [self._nodeTensor(arguments[0], node[0]), self._nodeTensor(arguments[1], node[1])]
-    dest = self._result(result, IndexedTensorDescription.fromNode(result, node), add, condition)
-    return self.handleLinear(dest, argnodes, condition, add, scalar)
+    args = [self._handleTensorDesc(operand) for operand in arguments]
+    dest = self._result(result, add, condition)
+    return self._linear(dest, args, condition, add, scalar,
+                        self._statement(result, arguments, add, scalar))
 
+  # (a copy covers all that its destination is read for, so that the entries its
+  # operand does not have are zeros there; hence not `result`)
+  def create_Permute(self, term, result, arguments, condition, add, scalar, prefetchName, routineCache, gemm_cfg):
+    return self.create_Copy(term, term.result, arguments, condition, add, scalar, prefetchName, routineCache, gemm_cfg)
 
-  def create_Permute(self, node, result, arguments, condition, add, scalar, prefetchName, routineCache, gemm_cfg):
-    term = arguments[0]
-    dest = self._result(result, IndexedTensorDescription.fromVar(result, node.indices), add, condition)
-    return self.handleLinear(dest, [self._varTensor(term, node.term().indices)], condition, add, scalar)
+  def create_Broadcast(self, term, result, arguments, condition, add, scalar, prefetchName, routineCache, gemm_cfg):
+    return self.create_Copy(term, term.result, arguments, condition, add, scalar, prefetchName, routineCache, gemm_cfg)
 
-  def create_Broadcast(self, node, result, arguments, condition, add, scalar, prefetchName, routineCache, gemm_cfg):
-    term = arguments[0]
-    dest = self._result(result, IndexedTensorDescription.fromVar(result, node.indices), add, condition)
-    return self.handleLinear(dest, [self._varTensor(term, node.term().indices)], condition, add, scalar)
+  def create_Copy(self, term, result, arguments, condition, add, scalar, prefetchName, routineCache, gemm_cfg):
+    dest = self._result(result, add, condition)
+    return self._linear(dest, [self._handleTensorDesc(arguments[0])], condition, add, scalar,
+                        self._statement(result, arguments, add, scalar))
 
-  def simple(self, result, term, condition, add, scalar, routineCache, gemm_cfg):
-    dest = self._result(result, IndexedTensorDescription.fromVar(result, self._indices(result)), add, condition)
-    return self.handleLinear(dest, [self._varTensor(term, self._indices(term))], condition, add, scalar)
+  @staticmethod
+  def _statement(result, terms, add, scalar):
+    """The statement, at the level the exporter is handed it.
+
+    Which kind of statement it is, is what the exported description says, in
+    the words the receiving side reads it in; here it is a destination,
+    operands with their index maps, a factor and an accumulation, which is
+    what every one of them has in common.
+    """
+    return ir.TensorOp(result, terms, alpha=scalar, add=add,
+                       generator=ExportedStatement)
 
   def getIndices(self, dest, ops):
     if dest is None:
@@ -1525,9 +1823,8 @@ class ExportFactory(KernelFactory):
 
     return target, permute
 
-  def handleLinear(self, dest, ops, condition, add, scalar):
+  def _linear(self, dest, ops, condition, add, scalar, statement):
     # convert indices to loop numbers
-
     target, permute = self.getIndices(dest, ops)
 
     # NOTE: the factor belongs in `linear.alpha` and nowhere else. Listing it
@@ -1545,6 +1842,6 @@ class ExportFactory(KernelFactory):
         'alpha': self._scalarTensor(scalar),
         'add': self._addMask(dest, add),
       },
-      # 'optype': node.optype
+      # 'optype': term.optype
     }
-    return self._emit(description)
+    return self._emit(description, condition, statement)

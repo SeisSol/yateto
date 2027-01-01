@@ -58,6 +58,12 @@ class FlopCount(object):
 
   __radd__ = __add__
 
+  def __mul__(self, factor):
+    """As often as that, which is what a loop makes of a count."""
+    return FlopCount({kind: count * int(factor) for kind, count in self._counts.items()})
+
+  __rmul__ = __mul__
+
   def __int__(self):
     return self.total()
 

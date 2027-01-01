@@ -65,6 +65,21 @@ class TestWhichProgramRunsInProcess:
     def test_not_on_another_interpreter(self, programs):
         assert gemmgen._pspammInProcess(program(programs, 'pspamm-there', '/no/such/python3')) is None
 
+    def test_the_script_of_pspamm_on_another_name_of_this_interpreter(self, programs, monkeypatch):
+        # python3 -> python3.12, and CMake names the latter
+        pytest.importorskip('pypspamm.cli')
+        (programs / 'python3.12').symlink_to(sys.executable)
+        (programs / 'python3').symlink_to('python3.12')
+        monkeypatch.setattr(sys, 'executable', str(programs / 'python3.12'))
+        assert gemmgen._pspammInProcess(program(programs, 'pspamm-here', programs / 'python3')) is not None
+
+    def test_not_in_another_environment_of_this_interpreter(self, programs):
+        # a virtual environment links to the interpreter it was made from
+        (programs / 'environment').mkdir()
+        (programs / 'environment' / 'python3').symlink_to(sys.executable)
+        shebang = programs / 'environment' / 'python3'
+        assert gemmgen._pspammInProcess(program(programs, 'pspamm-there', shebang)) is None
+
     def test_not_on_this_interpreter_with_options(self, programs):
         # An option such as -E or -S changes what the program imports.
         assert gemmgen._pspammInProcess(program(programs, 'pspamm-options', f'{sys.executable} -E')) is None

@@ -1,12 +1,11 @@
 """What a kernel leaves in the tensors it writes.
 
-The passes over the control flow graph substitute one variable for another,
-merge actions, chain GEMMs and let temporaries share a buffer, all of which
-has to leave every tensor the kernel is given with the value the statements
-say. So the actions are run here, on flat arrays as the generated code has
-them, and the result is held against numpy: once for the graph the unit tests
-of a kernel are written from, which no pass has touched, and once for the one
-the kernel itself is.
+The passes over the control flow graph substitute one variable for another and
+merge statements, all of which has to leave every tensor the kernel is given
+with the value the statements say. So the statements are run here, on flat
+arrays as the generated code has them, and the result is held against numpy:
+once for the graph the unit tests of a kernel are written from, which no pass
+has touched, and once for the one the kernel itself is.
 """
 from __future__ import annotations
 
@@ -20,14 +19,30 @@ import pytest
 import yateto.functions as yf
 from yateto import Tensor
 from yateto.ast.cost import BoundingBoxCostEstimator
-from yateto.ast.node import FusedGEMMs
-from yateto.controlflow.graph import Expression, Guard
-from yateto.controlflow.transformer import DetermineLocalInitialization
+from yateto.controlflow.transformer import Liveness
+from yateto.controlflow.verify import verify
 from yateto.generator import Kernel
+from yateto.guard import Guard
 from yateto.memory import CSCMemoryLayout, DenseMemoryLayout
 from yateto.type import Datatype
 
 N = 3
+
+
+@pytest.fixture(autouse=True)
+def updates(monkeypatch):
+    """The passes find the live sets anew only where they have replaced something. Each of these
+    updates has to give what an analysis from scratch gives."""
+    update = Liveness.update
+    updates = []
+
+    def checked(self, first, last):
+        update(self, first, last)
+        assert self.live == Liveness(self._cfg, self.live[-1]).live
+        updates.append((first, last))
+
+    monkeypatch.setattr(Liveness, 'update', checked)
+    return updates
 
 
 @dataclass
@@ -72,11 +87,10 @@ class Statement:
 
 
 class Machine:
-    """Runs the actions of a control flow graph, with one flat array per tensor or buffer."""
+    """Runs the statements of a control flow graph, with one flat array per tensor."""
 
     def __init__(self, layouts, values):
         self.memory = {}
-        self.buffers = {}
         for name, layout in layouts.items():
             self.memory[name] = np.full(layout.requiredReals(), np.nan)
             self.write(name, layout, values[name])
@@ -88,8 +102,7 @@ class Machine:
         return all(r.start <= e < r.stop for e, r in zip(entry, layout.bbox())) and layout.hasValue(entry)
 
     def array(self, name):
-        # the temporaries of the plain graph are not assigned to a buffer
-        return self.memory.setdefault(self.buffers.get(name, name), np.full(N * N, np.nan))
+        return self.memory.setdefault(name, np.full(N * N, np.nan))
 
     def read(self, name, layout):
         value = np.zeros(layout.shape())
@@ -110,40 +123,23 @@ class Machine:
         return all(bool(self.memory[str(variable)][0]) == polarity
                    for variable, _, polarity in Guard.coerce(guard).literals())
 
-    def step(self, result, node, variables, add, scalar, guard):
-        if not self.holds(guard):
-            return
-        operands = [self.read(str(variable), variable.memoryLayout()) for variable in variables]
-        value = operands[0]
-        if node is not None:
-            subscripts = ','.join(child.indices.tostring() for child in node)
-            value = np.einsum(f'{subscripts}->{node.indices.tostring()}', *operands)
-        self.write(str(result), result.memoryLayout(), (1 if scalar is None else scalar) * value, add)
-
     def run(self, cfg):
-        for size, buffer in [(size, buffer) for pp in cfg for buffer, size in (pp.initBuffer or {}).items()]:
-            self.memory[('buffer', buffer)] = np.full(size // 8, np.nan)
-        for pp in cfg:
-            self.buffers.update({str(local): ('buffer', buffer) for local, buffer in (pp.bufferMap or {}).items()})
-            action = pp.action
-            if action is None:
+        for action in cfg:
+            if not self.holds(action.getGuard()):
                 continue
-            if not isinstance(action.term, Expression):
-                self.step(action.result, None, [action.term], action.add, action.scalar, action.condition)
-            elif isinstance(action.term.node, FusedGEMMs):
-                variables = action.term.variableList()
-                for i, node in enumerate(action.term.node.get_children()):
-                    self.step(variables[3 * i], node, variables[3 * i + 1:3 * i + 3],
-                              action.add[i], action.scalar[i], action.condition[i])
-            else:
-                self.step(action.result, action.term.node, action.term.variableList(),
-                          action.add, action.scalar, action.condition)
+            operands = [self.read(operand.name, operand.memoryLayout) for operand in action.operands]
+            value = operands[0]
+            if not action.isCopy():
+                subscripts = ','.join(operand.indices.tostring() for operand in action.operands)
+                value = np.einsum(f'{subscripts}->{action.indices.tostring()}', *operands)
+            scalar = 1 if action.scalar is None else action.scalar
+            self.write(action.result.name, action.result.memoryLayout, scalar * value, action.add)
 
 
 def listing(program, cfg):
     return '\n'.join([str(statement) for statement in program] + ['=>'] + [
-        f'{a.result} {"+=" if a.add else "="} {"" if a.scalar is None else f"{a.scalar} * "}{a.term} {a.getGuard()}'
-        for a in (pp.action for pp in cfg) if a is not None])
+        f'{a.result} {"+=" if a.add else "="} {"" if a.scalar is None else f"{a.scalar} * "}{a.rhs()} {a.getGuard()}'
+        for a in cfg])
 
 
 def tensorsOf(program, sparse=None, temporary=()):
@@ -155,7 +151,7 @@ def tensorsOf(program, sparse=None, temporary=()):
     return tensors
 
 
-def check(arch, program, target='cpu', **kwargs):
+def check(arch, program, target='cpu', reuse=False, **kwargs):
     """Both graphs of the kernel leave what numpy says; returns the one of the kernel."""
     tensors = tensorsOf(program, **kwargs)
     kept = [name for name, tensor in tensors.items() if not tensor.temporary]
@@ -179,8 +175,9 @@ def check(arch, program, target='cpu', **kwargs):
     kernel.prepareUntilUnitTest(arch)
     # now rather than later: the next passes rewrite the nodes of this graph as well
     compare(kernel.cfg, {name: DenseMemoryLayout(tensors[name].shape()) for name in kept})
-    kernel.prepareUntilCodeGen(BoundingBoxCostEstimator, enableFusedGemm=True)
-    compare(DetermineLocalInitialization().visit(kernel.cfg), {name: tensors[name].memoryLayout() for name in kept})
+    kernel.prepareUntilCodeGen(BoundingBoxCostEstimator, reuse=reuse)
+    assert verify(kernel.cfg, reuse) == [], listing(program, kernel.cfg)
+    compare(kernel.cfg, {name: tensors[name].memoryLayout() for name in kept})
     return kernel.cfg
 
 
@@ -212,13 +209,13 @@ class TestResults:
     def test_a_conditional_store_needs_no_copy(self, arch):
         # where the condition holds, nobody needs the value from before
         cfg = check(arch, [Statement('Y', [(None, [('A', 'ik'), ('B', 'kj')])], guarded=True)])
-        assert [str(pp.action.result) for pp in cfg if pp.action is not None] == ['Y']
+        assert [str(action.result) for action in cfg] == ['Y']
 
     @pytest.mark.parametrize('columns', [None, (0, 1), (1, 3)])
     def test_a_sum_in_place_needs_no_copy(self, arch, columns):
         # neither if it is a window of Y, whose other columns are a result as well
         cfg = check(arch, [Statement('Y', [(None, [('Y', 'ij')]), (None, [('A', 'ik'), ('B', 'kj')])], columns)])
-        assert [(str(pp.action.result), pp.action.add) for pp in cfg if pp.action is not None] == [('Y', True)]
+        assert [(str(action.result), action.add) for action in cfg] == [('Y', True)]
 
     def test_a_summand_keeps_its_indices(self, arch):
         # C, which the kernel writes, is the first summand to be added, not the first in the sum
@@ -245,15 +242,19 @@ class TestRandomKernels:
     PROGRAMS = 40
 
     @staticmethod
-    def program(rng, temporaries, windows, conditions, transposed, written):
+    def program(rng, temporaries, windows, conditions, transposed, written, again=False):
         known = ['A', 'B', 'C', 'D']
+        used = []
 
         def factor(indices):
             return rng.choice(known), indices[::-1] if transposed and rng.random() < 0.3 else indices
 
         def term():
+            if again and used and rng.random() < 0.6:
+                return rng.choice(used)
             factors = [factor('ik'), factor('kj')] if rng.random() < 0.4 else [factor('ij')]
-            return rng.choice([None, None, -1.0, 2.0]), factors
+            used.append((rng.choice([None, None, -1.0, 2.0]), factors))
+            return used[-1]
 
         program = []
         for _ in range(rng.randint(2, 5)):
@@ -280,13 +281,14 @@ class TestRandomKernels:
         pattern[rng.randrange(N), rng.randrange(N)] = True
         return Tensor(name, (N, N), spp=pattern, memoryLayoutClass=rng.choice([DenseMemoryLayout, CSCMemoryLayout]))
 
+    @pytest.mark.parametrize('reuse', [False, True])
     @pytest.mark.parametrize('features', FEATURES)
-    def test_leaves_what_the_statements_say(self, arch, features):
+    def test_leaves_what_the_statements_say(self, arch, features, reuse):
         rng = random.Random(features)
         wanted = {'temporaries': False, 'windows': False, 'conditions': False, 'transposed': False,
                   'sparse': False, 'target': 'cpu', **FEATURES[features]}
         sparse, target = wanted.pop('sparse'), wanted.pop('target')
         for _ in range(self.PROGRAMS):
-            program = self.program(rng, written=['C', 'D'] if sparse else ['A', 'B', 'C', 'D'], **wanted)
+            program = self.program(rng, written=['C', 'D'] if sparse else ['A', 'B', 'C', 'D'], again=reuse, **wanted)
             patterns = {name: self.pattern(name, rng) for name in ('A', 'B')} if sparse else None
-            check(arch, program, target=target, sparse=patterns, temporary=['S', 'T'])
+            check(arch, program, target=target, reuse=reuse, sparse=patterns, temporary=['S', 'T'])

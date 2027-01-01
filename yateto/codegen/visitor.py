@@ -7,16 +7,17 @@ from functools import reduce
 from io import StringIO
 from ..memory import DenseMemoryLayout, PreparedImage
 from .. import aspp
-from ..controlflow.visitor import DerivedScalarsList, ScalarsSet, SortedGlobalsList, SortedPrefetchList
-from ..controlflow.transformer import DetermineLocalInitialization
-from ..controlflow.graph import Guard
-from ..controlflow.graph import Variable
+from ..guard import Guard
+from .. import ir
 from .arrangement import Arrangement, layoutTag
 from .code import Block, Cpp
+from .conditional import ConditionalCount, conditionNames
 from .factory import *
 from .flops import FlopCount
-from .common import BatchedOperationsAux, KernelAttributes
-from ..type import Scalar, Tensor, Datatype
+from .lowering import lower as lowerStatements
+from . import signature
+from .common import BatchedOperationsAux, KernelAttributes, TensorDescription
+from ..type import AddressingMode, Scalar, Tensor, Datatype, elementAddressing
 
 import numpy as np
 
@@ -32,8 +33,12 @@ INLINE = 'inline'
 MODIFIERS = '{} {} {}'.format(HOSTDEVICE, CONSTEXPR, STATIC)
 # For data, not functions. An execution space is a property of code: nvcc
 # refuses one on a variable ("memory qualifier on data member is not
-# allowed"), and a constexpr datum needs none to be read on either side.
+# allowed"), and a constexpr datum needs none to be read on either side, a
+# table at a constant index only (see LOCAL_TABLES).
 DATA_MODIFIERS = '{} {}'.format(CONSTEXPR, STATIC)
+#: Defined (yateto/Marker.h) where a marked function repeats the table that it
+#: reads at an index known at run time.
+LOCAL_TABLES = 'YATETO_LOCAL_TABLES'
 STATIC_INLINE = '{} {} {}'.format(HOSTDEVICE, STATIC, INLINE)
 HOSTDEVICE_INLINE = '{} {}'.format(HOSTDEVICE, INLINE)
 #: Alignment floor, for the image and for every entry in it.
@@ -90,20 +95,14 @@ class KernelGenerator(object):
   def deduce_single_scalar(self, scalar):
     return 1.0 if scalar is None else scalar
 
-  def deduce_scalar_list(self, action):
-    return [self.deduce_single_scalar(scalar) for scalar in action.scalar]
-
   def deduce_scalar(self, action):
-    if isinstance(action.scalar, list):
-      return self.deduce_scalar_list(action)
-    else:
-      return self.deduce_single_scalar(action.scalar)
+    return self.deduce_single_scalar(action.scalar)
 
   def _scalarName(self, scalar):
     """What the generated code calls a scalar that the caller sets."""
     return scalar.name()
 
-  def _generateScalarPrologue(self, cpp, cfg):
+  def _generateScalarPrologue(self, cpp, region):
     """Compute every scalar-only expression up front.
 
     They read nothing the kernel produces, so hoisting them here means they are
@@ -111,44 +110,102 @@ class KernelGenerator(object):
     statement. A guarded statement gets its factor computed regardless of the
     guard, which only matters for an expression that can trap.
     """
-    for scalar in DerivedScalarsList().visit(cfg):
+    for scalar in signature.derivedScalars(region):
       datatype = scalar.getDatatype(self._arch)
       value = scalar.expression.ccode(self._arch, self._scalarName)
       cpp(f'{datatype.ctype()} const {scalar.name()} = {value};')
 
-  def generate(self, cpp, cfg, factory,  routineCache, gemm_cfg):
-    hwFlops = FlopCount()
+  def build(self, cfg, factory, routineCache, gemm_cfg):
+    """The kernel as one region, stated over tensors.
+
+    Every statement of the control-flow graph goes into the same region, so
+    what stands next to what is a question the region can answer -- and so is
+    what the kernel needs from whoever calls it. Nothing is written yet.
+    """
+    region = ir.Region()
+    for action in cfg:
+      scalar = self.deduce_scalar(action)
+      prefetchName = '{}.{}'.format(self.PREFETCHVAR_NAME, action.prefetch.name()) if action.prefetch is not None else None
+      region.extend(factory.create(action, action.result, action.operands, action.condition, action.add, scalar, prefetchName, routineCache, gemm_cfg))
+    return ir.mergeGuards(region)
+
+  def emit(self, cpp, region, factory, routineCache, gemm_cfg, guardedFlops=None):
+    """The region, improved and written out once.
+
+    It is lowered and improved before anything is written, which is also what
+    decides how much storage the kernel needs: a buffer the passes leave
+    nothing reading is not declared at all.
+
+    `guardedFlops`: a ConditionalCount that receives the FLOPs of the region
+    by the guards they are under.
+    """
+    statements = ir.dump(region) if self.trace else None
+    factory.chain(region, gemm_cfg)
+    lowerStatements(region, gemm_cfg)
+    if factory.optimizes():
+      ir.fuseLoops(region)
+      ir.scalarize(region)
+    if self.trace:
+      self._writeTrace(cpp, statements, ir.dump(region))
+    datatypes = {name: buffer.datatype
+                 for name, buffer in ir.buffers(region).items()}
+
     # temporary memory required (per element in case of gpu)
     # NOTE: it is required to know in case if the memory is allocated on the heap
     #       an provided by the user
     required_tmp_mem = 0
-    cfg = DetermineLocalInitialization().visit(cfg)
-    self._generateScalarPrologue(cpp, cfg)
     if factory.allocateTemporary():
-      localPtrs = set()
-      for pp in cfg:
-        localPtrs.update(pp.bufferMap.keys())
-      for localPtr in sorted(localPtrs, key=str):
-        cpp(f'{localPtr.datatype.ctype()}* {localPtr};')
-    for pp in cfg:
-      if factory.allocateTemporary():
-        for buf, size in pp.initBuffer.items():
-          required_tmp_mem += size
-          bufname = self._bufferName(buf)
-          # NOTE: size is in bytes here, hence the untyped (int8_t) buffer
-          factory.temporary(bufname, size, None)
-        for local, buf in pp.bufferMap.items():
-          # buffers are untyped storage; each pointer is cast to its own type
-          cpp(f'{local} = reinterpret_cast<{local.datatype.ctype()}*>({self._bufferName(buf)});')
-      action = pp.action
-      if action:
-        scalar = self.deduce_scalar(action)
-        if action.isRHSExpression():
-          prefetchName = '{}.{}'.format(self.PREFETCHVAR_NAME, action.term.node.prefetch.name()) if action.term.node.prefetch is not None else None
-          hwFlops += factory.create(action.term.node, action.result, action.term.variableList(), action.condition, action.add, scalar, prefetchName, routineCache, gemm_cfg)
-        else:
-          hwFlops += factory.assign(action.result, action.term, action.condition, action.add, scalar, routineCache, gemm_cfg)
+      shares, sizes = ir.assign(region)
+      for name in sorted(shares):
+        cpp(f'{datatypes[name].ctype()}* {name};')
+      for share in sorted(sizes):
+        required_tmp_mem += sizes[share]
+        # NOTE: size is in bytes here, hence the untyped (int8_t) buffer
+        factory.temporary(self._bufferName(share), sizes[share], None)
+      for name in sorted(shares):
+        # buffers are untyped storage; each pointer is cast to its own type
+        cpp(f'{name} = reinterpret_cast<{datatypes[name].ctype()}*>'
+            f'({self._bufferName(shares[name])});')
+
+    ir.CppEmitter(cpp, routineCache).emit(region)
+
+    # after the emission, as a backend that writes its statement itself says
+    # what it issued when it does
+    hwFlops = FlopCount()
+    for op in region:
+      flops = ir.countFlops(ir.Region([op]))
+      hwFlops += flops
+      if guardedFlops is not None:
+        guardedFlops.add([op.condition if isinstance(op, ir.If) else Guard.always()], flops)
     return hwFlops, required_tmp_mem
+
+  #: Whether to write down what a kernel is made of, beside what it is
+  #: written from. Off unless asked for: it is there to be read while
+  #: following something through, and it is several times the size of the code
+  #: it describes.
+  trace = False
+
+  @staticmethod
+  def _writeTrace(cpp, statements, lowered):
+    """Write down what the kernel is made of, beside what it is written from.
+
+    A generated kernel says what it does and not what it came from, and the
+    two are several passes apart: a statement stated over tensors becomes
+    loops, loops standing next to each other are fused, what one of them
+    computes is read back rather than stored. Both are put here so a line of
+    the code below can be traced to the statement it came from.
+    """
+    for what, lines in (('statements', statements), ('lowered to', lowered)):
+      if not lines:
+        continue
+      cpp(f'// {what}:')
+      for line in lines:
+        cpp(f'//   {line}')
+
+  def generate(self, cpp, cfg, factory, routineCache, gemm_cfg, guardedFlops=None):
+    region = self.build(cfg, factory, routineCache, gemm_cfg)
+    self._generateScalarPrologue(cpp, region)
+    return self.emit(cpp, region, factory, routineCache, gemm_cfg, guardedFlops)
 
 class OptimizedKernelGenerator(KernelGenerator):
   NAMESPACE = 'kernel'
@@ -158,6 +215,7 @@ class OptimizedKernelGenerator(KernelGenerator):
   NONZEROFLOPS_NAME = 'NonZeroFlops'
   HARDWAREFLOPS_NAME = 'HardwareFlops'
   OUTBOUND_BYTES_NAME = 'OutboundBytes'
+  CONDITIONS_NAME = 'Conditions'
   INBOUND_CONST_BYTES_NAME = 'InboundConstBytes'
   INBOUND_BYTES_NAME = 'InboundBytes'
   MEMBER_FUNCTION_PTR_NAME = 'member_function_ptr'
@@ -165,10 +223,12 @@ class OptimizedKernelGenerator(KernelGenerator):
   TEMP_MAX_MEM_REQUIRED_NAME = 'TmpMaxMemRequiredInBytes'
   BIND_GLOBALS_NAME = 'bindGlobals'
   BIND_GLOBALS_ARGUMENT = 'pool'
+  VISIT_OPERANDS_NAME = 'visitOperands'
+  VISIT_OPERANDS_ARGUMENT = 'visit'
 
 
   def __init__(self, arch, routineCache, dataCache, routine_exporters, namespace='',
-               families=None):
+               families=None, deviceLayouts=None):
     super().__init__(arch)
     self._routineCache = routineCache
     #: Reachable while the kernels are written out, and not only afterwards,
@@ -186,6 +246,11 @@ class OptimizedKernelGenerator(KernelGenerator):
     #: about has to be stored twice.
     self._arrangements = collections.OrderedDict()
     self._routine_exporters = routine_exporters
+    #: Per target, whether its kernels were generated against the tensors'
+    #: device layouts (`Tensor.deviceLayout`). What a kernel says about its
+    #: operands -- how a family is arranged, how many bytes it moves -- says it
+    #: about the layouts it reads.
+    self._deviceLayouts = deviceLayouts if deviceLayouts is not None else (lambda target: False)
     self._poolType = '::{}{}'.format('{}::'.format(namespace) if namespace else '',
                                      PoolGenerator.POOL_STRUCT_NAME)
 
@@ -217,7 +282,9 @@ class OptimizedKernelGenerator(KernelGenerator):
                  attrs,
                  inMemory=None,
                  reads=None,
-                 offered=None):
+                 offered=None,
+                 addressing=None,
+                 conditional=None):
 
       self.nonZeroFlops = nonZeroFlops
       self.hwFlops = hwFlops
@@ -249,6 +316,14 @@ class OptimizedKernelGenerator(KernelGenerator):
       #: Per family, the members this kernel reads in an arrangement its
       #: generator asked for, which only the pool holds.
       self.offered = offered if offered is not None else {}
+      #: Per family, how each member this kernel reads states it is
+      #: addressed (`Tensor.addressing`, None where it leaves it to be
+      #: deduced). What the struct's members are -- a pointer or a table of
+      #: them, an index list, a stride or a slot to set -- follows from it.
+      self.addressing = addressing if addressing is not None else {}
+      #: By the name of the constant that holds the whole of it, what a kernel
+      #: does by the conditions of its statements (`ConditionalCount`).
+      self.conditional = conditional if conditional is not None else {}
 
     @classmethod
     def _addTensor(cls, tensor, tensors):
@@ -262,31 +337,46 @@ class OptimizedKernelGenerator(KernelGenerator):
       else:
         tensors[base_name] = {group}
 
-  def generateKernelOutline(self, nonZeroFlops, cfg, gemm_cfg, target, attrs=None):
-    # NOTE: sorted, because these become the kernel's scalar members and a set
-    #       enumerates in an order PYTHONHASHSEED varies between runs.
-    scalarsP = sorted(ScalarsSet().visit(cfg), key=str)
-    variables = SortedGlobalsList().visit(cfg)
+  def generateKernelOutline(self, nonZeroFlops, cfg, gemm_cfg, target, attrs=None, guardedFlops=None):
+    """What the kernel costs and what it needs, and the function itself.
+
+    The region is built first and the interface is read off it, so what the
+    kernel asks its caller for is what its statements name -- and a statement
+    that stands nowhere, because it can never run, asks for nothing.
+    """
     tensors = collections.OrderedDict()
     writable = dict()
     is_compute_constant_tensors = dict()
     scalars = collections.OrderedDict()
     datatype = dict()
     members = dict()
+    addressing = dict()
 
     inConstTensors = {}
     inTensors = {}
     outTensors = {}
+    # Whether this kernel reads its operands as the device holds them.
+    device = self._deviceLayouts(target)
 
-    # The body first: which immediate operands a generator could not take, and
-    # so reads from memory after all, is only known once it has been asked.
     functionIO = StringIO()
     function = ''
+    issuedFlops = ConditionalCount()
     with Cpp(functionIO) as fcpp:
       attrs = attrs if attrs is not None else KernelAttributes()
       factory = self._routine_factories[target](fcpp, self._arch, target, attrs,
                                                 self._dataCache)
-      hwFlops, tmp_memory = super().generate(fcpp, cfg, factory, self._routineCache, gemm_cfg)
+      region = self.build(cfg, factory, self._routineCache, gemm_cfg)
+      # Before the statements are lowered, and once every generator has been
+      # asked which immediate operands it cannot take (`factory.inMemory`).
+      # NOTE: sorted, because these become the kernel's scalar members and a set
+      #       enumerates in an order PYTHONHASHSEED varies between runs.
+      scalarsP = sorted(signature.scalars(region), key=str)
+      operands = signature.globals(region)
+      prefetchTensors = signature.prefetch(region)
+
+      self._generateScalarPrologue(fcpp, region)
+      hwFlops, tmp_memory = self.emit(fcpp, region, factory, self._routineCache,
+                                      gemm_cfg, issuedFlops)
       factory.post_generate(self._routineCache)
       factory.freeTmp()
       factory.reset_stream()
@@ -294,49 +384,51 @@ class OptimizedKernelGenerator(KernelGenerator):
       function = functionIO.getvalue()
     inMemory = factory.inMemory
 
-    # A by-value operand is a scalar wherever it turns up, not only in the
-    # scaling slot of an action. Collected here rather than only from there,
-    # because a kernel that uses one both ways would otherwise declare the name
-    # twice -- once by value and once as a pointer -- and not compile.
-    byValue = [var.tensor for var in variables if var.tensor.isPassedByValue()]
+    # A by-value operand is a scalar wherever it turns up (signature.scalars), not
+    # only in the scaling slot of an action: a kernel that uses one both ways
+    # would otherwise declare the name twice -- once by value and once as a
+    # pointer -- and not compile.
+    #
     # An operand whose data is in the generated code has nothing to pass and
     # nothing to bind: neither a member nor a scalar. It stays in the
     # initializer namespace, where it describes a tensor rather than an
     # argument -- unless one of the generators here read it from memory, in
     # which case it is a constant member like any other.
-    variables = [var for var in variables
-                 if not var.tensor.isPassedByValue()
-                 and (var.tensor.isPassedAsArgument()
-                      or var.tensor.nameWithNamespace() in inMemory)]
-    for scalar in sorted(set(scalarsP) | set(byValue), key=str):
+    operands = [operand for operand in operands
+                if not operand.tensor.isPassedByValue()
+                and (operand.tensor.isPassedAsArgument()
+                     or operand.tensor.nameWithNamespace() in inMemory)]
+    for scalar in scalarsP:
       self.KernelOutline._addTensor(scalar, scalars)
       datatype[scalar.baseNameWithNamespace()] = scalar.getDatatype(self._arch)
-    for var in variables:
-      self.KernelOutline._addTensor(var.tensor, tensors)
-      bn = var.tensor.baseNameWithNamespace()
+    for operand in operands:
+      self.KernelOutline._addTensor(operand.tensor, tensors)
+      bn = operand.tensor.baseNameWithNamespace()
 
-      datatype[bn] = var.datatype
+      datatype[bn] = operand.datatype
 
       if bn in writable:
-        if var.writable:
+        if operand.writable:
           writable[bn] = True
       else:
-        writable[bn] = var.writable
+        writable[bn] = operand.writable
 
-      is_compute_constant_tensors[bn] = var.tensor.is_compute_constant()
+      is_compute_constant_tensors[bn] = operand.tensor.is_compute_constant()
 
       # Noted per member. The family is what is arranged, so the layouts are
       # put together into one once every operand has been seen.
-      members.setdefault(bn, collections.OrderedDict())[var.tensor.group()] = \
-        var.tensor.memoryLayout()
+      members.setdefault(bn, collections.OrderedDict())[operand.tensor.group()] = \
+        operand.tensor.layoutFor(device)
+      addressing.setdefault(bn, collections.OrderedDict())[operand.tensor.group()] = \
+        operand.tensor.addressing
 
-      nm = var.tensor.nameWithNamespace()
+      nm = operand.tensor.nameWithNamespace()
 
-      size = var.tensor.memoryLayout().storage().requiredReals() * self._arch.bytesPerReal
-      if var.tensor.is_compute_constant():
+      size = operand.tensor.layoutFor(device).storage().requiredReals() * self._arch.bytesPerReal
+      if operand.tensor.is_compute_constant():
         inConstTensors[nm] = size
       else:
-        if var.writable:
+        if operand.writable:
           outTensors[nm] = size
         else:
           inTensors[nm] = size
@@ -350,11 +442,10 @@ class OptimizedKernelGenerator(KernelGenerator):
     # A member this kernel never reads is in the table it is handed all the
     # same, and a family of tensors laid out differently is that family held
     # one way rather than two arrangements in conflict.
-    layouts = {baseName: Arrangement.of(self._families[baseName])
+    layouts = {baseName: Arrangement.of(self._families[baseName], device)
                if baseName in self._families else Arrangement(byGroup)
                for baseName, byGroup in members.items()}
 
-    prefetchTensors = SortedPrefetchList().visit(cfg)
     prefetch = collections.OrderedDict()
     for tensor in prefetchTensors:
       self.KernelOutline._addTensor(tensor, prefetch)
@@ -362,7 +453,11 @@ class OptimizedKernelGenerator(KernelGenerator):
     # Counted by whoever issued it: a generator working in a precision other
     # than the operation's is the only one that can say what it issued, and
     # in what.
-    hwFlops = hwFlops + FlopCount(factory.flopReport())
+    reported = FlopCount(factory.flopReport())
+    hwFlops = hwFlops + reported
+
+    conditional = self._byCondition(cfg, guardedFlops, issuedFlops, reported,
+                                    inConstTensors, inTensors, outTensors)
 
     # Asked once the kernel is built, because only then does the generator
     # know how it wants to read what it reads, and once the operands are
@@ -420,7 +515,118 @@ class OptimizedKernelGenerator(KernelGenerator):
                               attrs,
                               inMemory,
                               {baseName: frozenset(byGroup) for baseName, byGroup in members.items()},
-                              {baseName: frozenset(groups) for baseName, groups in offeredMembers.items()})
+                              {baseName: frozenset(groups) for baseName, groups in offeredMembers.items()},
+                              addressing,
+                              conditional)
+
+  def _byCondition(self, cfg, nonZeroFlops, issuedFlops, reported, inConstTensors, inTensors, outTensors):
+    """The counts of a kernel by the conditions of its statements, or none
+    where no statement has one that the caller could know."""
+    if nonZeroFlops is None:
+      return {}
+    hwFlops = issuedFlops
+    if reported:
+      # A generator that takes the kernel as a whole reports its FLOPs as a
+      # whole. They are those of the same statements, and more of them where
+      # it computes on zeros.
+      hwFlops.addLike(int(reported), nonZeroFlops)
+    # an operand is moved where one of the statements that use it runs, and a
+    # condition is read wherever a statement asks for it
+    users = collections.defaultdict(list)
+    for action in cfg:
+      for var in action.result.variables() | action.variables():
+        users[var].append(action.getGuard())
+      for var in action.guardVariables():
+        users[var].append(Guard.always())
+    guards = {var.tensor.nameWithNamespace(): guards for var, guards in users.items() if var.isGlobal()}
+    def moved(tensors):
+      count = ConditionalCount()
+      for name, size in tensors.items():
+        count.add(guards[name], size)
+      return count
+    counts = {self.NONZEROFLOPS_NAME: nonZeroFlops,
+              self.HARDWAREFLOPS_NAME: hwFlops,
+              self.INBOUND_CONST_BYTES_NAME: moved(inConstTensors),
+              self.INBOUND_BYTES_NAME: moved(inTensors),
+              self.OUTBOUND_BYTES_NAME: moved(outTensors)}
+    return counts if conditionNames(counts.values()) else {}
+
+  def _generateOperandVisitor(self, header, scalars, tensors, writable, isBound, target,
+                              runtimeStrides, runtimeSlots):
+    """A function over the operands a caller hands over, for code that knows where the tensors
+    lie, but not which of them a kernel asks for."""
+    support = '::{}'.format(SUPPORT_LIBRARY_NAMESPACE)
+
+    def described(baseName, access):
+      prefix, member = Tensor.splitBasename(baseName)
+      return '{}::KernelOperand<{}{}::{}, {}::Access::{}>{{}}'.format(
+        support, prefix, InitializerGenerator.TENSOR_NAMESPACE, member, support, access)
+
+    def memberOf(name, group):
+      return '{}({})'.format(name, ', '.join(map(str, group))) if group else name
+
+    def visited(baseName, access, member, group):
+      header('{}({});'.format(self.VISIT_OPERANDS_ARGUMENT, ', '.join(
+        [described(baseName, access), member] + ['{}U'.format(index) for index in group])))
+
+    header('//! Calls `{}` for every operand and every scalar the caller hands over (the constants '
+           'come from'.format(self.VISIT_OPERANDS_ARGUMENT))
+    header('//! `{}`), with the `{}::KernelOperand` it is, the member that takes it, and its index in its '
+           'family.'.format(self.BIND_GLOBALS_NAME, SUPPORT_LIBRARY_NAMESPACE))
+    header('template<typename VisitorT>')
+    with header.Function(self.VISIT_OPERANDS_NAME, 'VisitorT&& {}'.format(self.VISIT_OPERANDS_ARGUMENT)):
+      header('static_cast<void>({});'.format(self.VISIT_OPERANDS_ARGUMENT))
+      for baseName, groups in scalars.items():
+        name = Tensor.splitBasename(baseName)[1]
+        for group in sorted(groups):
+          visited(baseName, 'Value', memberOf(name, group), group)
+      for baseName, groups in tensors.items():
+        name = Tensor.splitBasename(baseName)[1]
+        for group in sorted(self._handedOver(groups, self._families.get(baseName, {}), isBound(baseName))):
+          member = memberOf(name, group)
+          if target == 'gpu':
+            def parameter(which, asked):
+              where = memberOf(BatchedOperationsAux.parameterName(which, baseName), group)
+              return '&' + where if baseName in asked else 'nullptr'
+            member = '{}::BatchMember{{{}, {}, {}, {}}}'.format(
+              support, member,
+              memberOf('{}_{}'.format(BatchedOperationsAux.EXTRA_OFFSET_NAME, name), group),
+              parameter('stride', runtimeStrides), parameter('slot', runtimeSlots))
+          visited(baseName, 'Write' if writable[baseName] else 'Read', member, group)
+    header.emptyline()
+
+  def _generateByCondition(self, header, kernelOutlines, familyStride):
+    """Overloads of the functions that state the counts, which take the
+    conditions of the statements: `nonZeroFlops({.flag = true})`."""
+    names = {index: conditionNames(outline.conditional.values())
+             for index, outline in enumerate(kernelOutlines) if outline and outline.conditional}
+    if not names:
+      return
+    header.emptyline()
+    header('//! The conditions that statements of this kernel run under. Given them, the functions below count what')
+    header('//! the kernel does where they are so; the functions above count all of its statements.')
+    with header.Struct(self.CONDITIONS_NAME):
+      for name in collections.OrderedDict.fromkeys(name for known in names.values() for name in known.values()):
+        header('bool {}{{}};'.format(name))
+    stride = familyStride if familyStride is not None else ()
+    args = ['[[maybe_unused]] {} given'.format(self.CONDITIONS_NAME)]
+    if stride:
+      args.append(typedNdArgs(len(stride), self._arch.uintTypename))
+    for constant in [self.NONZEROFLOPS_NAME, self.HARDWAREFLOPS_NAME, self.INBOUND_CONST_BYTES_NAME,
+                     self.INBOUND_BYTES_NAME, self.OUTBOUND_BYTES_NAME]:
+      function = constant[:1].lower() + constant[1:]
+      with header.Function(function, ', '.join(args), '{} {}'.format(MODIFIERS, self._arch.ulongTypename)):
+        for index, known in names.items():
+          count = kernelOutlines[index].conditional[constant].ccode(
+            {condition: 'given.' + name for condition, name in known.items()})
+          if not stride:
+            header('return {};'.format(count))
+          else:
+            with header.If('{} == {}'.format(indexFun(stride), index)):
+              header('return {};'.format(count))
+        if stride:
+          # a member of the family without conditions
+          header('return {}({});'.format(function, ', '.join(ndargs(len(stride)))))
 
   def arrangements(self):
     """Per tensor, the arrangements the kernels actually read it in."""
@@ -497,9 +703,7 @@ class OptimizedKernelGenerator(KernelGenerator):
     handed = dict()
     for baseName, groups in tensors.items():
       bound = bool(constant.get(baseName)) and not writable.get(baseName)
-      family = families.get(baseName, {})
-      handed[baseName] = {group for group in groups
-                          if not bound or family.get(group) is None or family[group].values() is None}
+      handed[baseName] = cls._handedOver(groups, families.get(baseName, {}), bound)
       operands.append({'name': baseName,
                        'member': Tensor.splitBasename(baseName)[1],
                        'rank': rankOf(groups),
@@ -530,6 +734,13 @@ class OptimizedKernelGenerator(KernelGenerator):
                   for baseName, groups in scalars.items()],
       'kernels': kernels,
     }
+
+  @staticmethod
+  def _handedOver(groups, family, bound):
+    """The members of a family that a caller hands over: all a kernel uses, or, of a constant
+    `bindGlobals` binds, the ones the pool holds no values for."""
+    return {group for group in groups
+            if not bound or family.get(group) is None or family[group].values() is None}
 
   @classmethod
   def _addFromKO(cls, koEntries, entries):
@@ -680,6 +891,70 @@ class OptimizedKernelGenerator(KernelGenerator):
         raise RuntimeError("kernels within the same family were given different "
                            "attributes.")
 
+    # How each family is addressed, over every variant and every member the
+    # generator knows of: one member of the struct holds the whole family, so
+    # a member no variant reads is in it all the same.
+    addressing = collections.OrderedDict()
+    for ko in kernelOutlines:
+      if ko:
+        for baseName, byGroup in ko.addressing.items():
+          addressing.setdefault(baseName, collections.OrderedDict()).update(byGroup)
+    for baseName in tensors:
+      for group, tensor in self._families.get(baseName, {}).items():
+        addressing.setdefault(baseName, collections.OrderedDict()).setdefault(
+          group, tensor.addressing)
+
+    def familyMode(baseName):
+      """The mode every member of a family the caller fills is addressed in.
+
+      One, because the members share one member of the struct and so one
+      type: a pointer to the element, or to a table of pointers. A member that
+      states none is deduced the way everything else deduces it, through a
+      pointer of its own.
+      """
+      modes = []
+      for addr in addressing.get(baseName, {}).values():
+        mode = AddressingMode.INDIRECT if addr is None else addr.mode
+        if mode not in modes:
+          modes.append(mode)
+      if len(modes) > 1:
+        raise ValueError('The members of {} are addressed in different modes ({}); they share '
+                         'one member of {}, which can only have one type.'.format(
+                           Tensor.splitBasename(baseName)[1], ', '.join(map(str, modes)), name))
+      return modes[0] if modes else AddressingMode.INDIRECT
+
+    def elementParameters(baseName, groups=None):
+      """`(group, ElementAddressing)` for the members of a family that state a
+      mode reaching an element, of all of them or of `groups`."""
+      return [(group, elementAddressing(addr))
+              for group, addr in addressing.get(baseName, {}).items()
+              if (groups is None or group in groups) and elementAddressing(addr) is not None]
+
+    def runtimeIn(baseName, parameter, groups=None):
+      """The members of a family whose `parameter` the caller sets at run time."""
+      return [(group, element) for group, element in elementParameters(baseName, groups)
+              if element.isRuntime(parameter)]
+
+    def indexedIn(baseName, groups=None):
+      return any(element.isIndexed() for _, element in elementParameters(baseName, groups))
+
+    #: The members the batch is reached through beyond the pointers: the index
+    #: list, where an operand reaches its element through it, and a stride or a
+    #: slot per family that leaves it to run time. A device kernel's only; a
+    #: kernel on the host is handed one element's data, whatever the mode.
+    indexListed = target == 'gpu' and any(indexedIn(baseName) for baseName in tensors)
+    runtimeStrides = [baseName for baseName in tensors
+                      if target == 'gpu' and runtimeIn(baseName, 'stride')]
+    runtimeSlots = [baseName for baseName in tensors
+                    if target == 'gpu' and runtimeIn(baseName, 'slot')]
+    generated = ([BatchedOperationsAux.ELEMENT_INDICES_NAME] if indexListed else []) \
+      + [BatchedOperationsAux.parameterName('stride', baseName) for baseName in runtimeStrides] \
+      + [BatchedOperationsAux.parameterName('slot', baseName) for baseName in runtimeSlots]
+    for member in generated:
+      if member in taken:
+        raise ValueError('{} needs a member {} to reach its operands by, and a tensor of '
+                         'that name is already one.'.format(name, member))
+
     if familyStride is not None:
       executeName = lambda index: self.EXECUTE_NAME + str(index)
       formatArray = lambda lst: '{{{}}}'.format(', '.join([str(l) for l in lst]))
@@ -691,13 +966,16 @@ class OptimizedKernelGenerator(KernelGenerator):
 
     with header.Namespace(self.NAMESPACE):
       with header.Struct(name):
+        # what the constants of the struct are, by their names
+        constantValues = {}
         def addConst(name, attrcall):
+          constantValues[name] = formatArray([attrcall(kernelOutline) if kernelOutline else 0 for kernelOutline in kernelOutlines])
           header('{} {} const {}{} = {};'.format(
             DATA_MODIFIERS,
             self._arch.ulongTypename,
             name,
             brackets,
-            formatArray([attrcall(kernelOutline) if kernelOutline else 0 for kernelOutline in kernelOutlines])
+            constantValues[name]
           ))
 
         addConst(self.NONZEROFLOPS_NAME, lambda ko: ko.nonZeroFlops)
@@ -721,12 +999,8 @@ class OptimizedKernelGenerator(KernelGenerator):
         addConst(self.OUTBOUND_BYTES_NAME, lambda ko: ko.outBytes)
 
         # tmp mem required by a kernel(s)
+        addConst(self.TEMP_MEM_REQUIRED_NAME, lambda ko: ko.tmp_mem_size)
         tmp_mem_list = [kernelOutline.tmp_mem_size if kernelOutline else 0 for kernelOutline in kernelOutlines]
-        header('{} {} const {}{} = {};'.format(DATA_MODIFIERS,
-                                               self._arch.ulongTypename,
-                                               self.TEMP_MEM_REQUIRED_NAME,
-                                               brackets,
-                                               formatArray(tmp_mem_list)))
 
         header('{} {} const {} = {};'.format(DATA_MODIFIERS,
                                              self._arch.ulongTypename,
@@ -746,7 +1020,12 @@ class OptimizedKernelGenerator(KernelGenerator):
           prefix, base_name = Tensor.splitBasename(base_name_with_namespace)
           member = member if member is not None else base_name
           typ = datatype.ctype()
-          ptr_type = '**' if not is_constant and target == 'gpu' else '*'
+          # What a device kernel is handed for an operand the caller fills:
+          # the element's data or a table of pointers to it, as its mode says
+          # -- through its own pointer, unless it states otherwise. A constant
+          # is the pool's one copy, and the host is handed one element.
+          ptr_type = (familyMode(base_name_with_namespace).pointer_type()
+                      if not is_constant and target == 'gpu' else '*')
           if not writable:
             typ += ' const'
           if len(next(iter(groups))) > 0:
@@ -850,6 +1129,12 @@ class OptimizedKernelGenerator(KernelGenerator):
           # kernel that computes all of them.
           if attrs.flags:
             header(f'unsigned *{BatchedOperationsAux.FLAGS_NAME} = nullptr;')
+          # One index list a launch, shared by every operand that reaches its
+          # element through one, and as long as `numElements`. Only where some
+          # operand does: without the member, a caller binding a list to a
+          # kernel that reads none fails to compile.
+          if indexListed:
+            header(f'unsigned const* {BatchedOperationsAux.ELEMENT_INDICES_NAME} = nullptr;')
 
           def generate_extra_offset_args(base_name_with_namespace, groups):
             prefix, base_name = Tensor.splitBasename(base_name_with_namespace)
@@ -864,7 +1149,29 @@ class OptimizedKernelGenerator(KernelGenerator):
 
           for base_name, groups in tensors.items():
             generate_extra_offset_args(base_name, groups)
+
+          # What reaches an element beyond its pointer: the stride and the
+          # slot of a family that leaves them to run time, styled as the
+          # offset is. A stride of 0 is unset, which `execute` asserts
+          # against; like the offsets, they stay bound across launches.
+          def generate_parameter_args(base_name_with_namespace, groups, parameter, typ):
+            prefix, base_name = Tensor.splitBasename(base_name_with_namespace)
+            member_name = BatchedOperationsAux.parameterName(parameter, base_name_with_namespace)
+            if len(next(iter(groups))) > 0:
+              class_name = f'{prefix}{InitializerGenerator.TENSOR_NAMESPACE}::{base_name}'
+              container_type = f'{InitializerGenerator.CONTAINER_CLASS_NAME}<{typ}>'
+              header(f'{class_name}::{container_type} {member_name};')
+            else:
+              header(f'{typ} {member_name}{{}};')
+
+          for base_name in runtimeStrides:
+            generate_parameter_args(base_name, tensors[base_name], 'stride', 'std::size_t')
+          for base_name in runtimeSlots:
+            generate_parameter_args(base_name, tensors[base_name], 'slot', 'unsigned')
         header.emptyline()
+
+        self._generateOperandVisitor(header, scalars, tensors, writable, isBound, target,
+                                     runtimeStrides, runtimeSlots)
 
         if len(prefetch) > 0:
           with header.Struct(self.PREFETCHSTRUCT_NAME):
@@ -889,7 +1196,11 @@ class OptimizedKernelGenerator(KernelGenerator):
           indexF = indexFun(familyStride)
           familySize = len(kernelOutlines)
           boundsCheck = 'assert({} < {});'.format(indexF, familySize)
-          with header.Function(self.FIND_EXECUTE_NAME, args, '{} {}'.format(MODIFIERS, self.MEMBER_FUNCTION_PTR_NAME)):
+          # On the host only: the pointers lead to members that are there only,
+          # and so is the table that holds them. (nvcc compiles a marked
+          # function for the device as soon as host code calls it.)
+          with header.Function(self.FIND_EXECUTE_NAME, args,
+                               '{} {} {}'.format(CONSTEXPR, STATIC, self.MEMBER_FUNCTION_PTR_NAME)):
             header(boundsCheck)
             header('return {}[{}];'.format(self.EXECUTE_ARRAY_NAME, indexF))
           with header.Function(self.EXECUTE_NAME, args, '{} void'.format(INLINE)):
@@ -915,7 +1226,12 @@ class OptimizedKernelGenerator(KernelGenerator):
           with header.Function(funName, args, f'{MODIFIERS} {self._arch.ulongTypename}'):
             if boundsCheck is not None:
               header(boundsCheck)
+              with header.PPIfdef(LOCAL_TABLES):
+                header('{} {} {}[] = {};'.format(
+                  CONSTEXPR, self._arch.ulongTypename, function, constantValues[function]))
             header(f'return {function}{indexer};')
+
+        self._generateByCondition(header, kernelOutlines, familyStride)
 
     for index, kernelOutline in enumerate(kernelOutlines):
       if kernelOutline is None:
@@ -969,6 +1285,18 @@ class OptimizedKernelGenerator(KernelGenerator):
         if target == 'gpu':
           cpp(f'assert({BatchedOperationsAux.NUM_ELEMENTS_NAME} != 0);')
           cpp(f'assert({BatchedOperationsAux.STREAM_PTR_NAME} != {BatchedOperationsAux.FORBIDDEN_STREAM_PTR});')
+          # What this variant reaches its operands through, beyond the
+          # pointers: set, and the slots in range.
+          read = kernelOutline.tensors
+          if any(indexedIn(baseName, groups) for baseName, groups in read.items()):
+            cpp(f'assert({BatchedOperationsAux.ELEMENT_INDICES_NAME} != nullptr);')
+          for baseName, groups in read.items():
+            for parameter, check in (('stride', lambda element: '!= 0'),
+                                     ('slot', lambda element: f'< {element.slots}')):
+              member = BatchedOperationsAux.parameterName(parameter, baseName)
+              for group, element in runtimeIn(baseName, parameter, groups):
+                index = '({})'.format(','.join(str(g) for g in group)) if len(group) > 0 else ''
+                cpp(f'assert({member}{index} {check(element)});')
 
         cpp(kernelOutline.function)
 
@@ -984,6 +1312,8 @@ class UnitTestGenerator(KernelGenerator):
   TMP_SIZE = '_tmpMemSize'
   FLAGS_MEM = '_flags'
   DEV_FLAGS_MEM = '_dev_flags'
+  INDICES_MEM = '_elementIndices'
+  DEV_INDICES_MEM = '_dev_elementIndices'
   DEV_POOL_MEM = '_dev_pool'
 
   def __init__(self, arch):
@@ -992,14 +1322,6 @@ class UnitTestGenerator(KernelGenerator):
   def _scalarName(self, scalar):
     # the test holds every member of a family in a variable of its own
     return self._tensorNameS(scalar)
-
-  def deduce_single_scalar(self, scalar):
-    if scalar is None:
-      return 1.0
-    elif isinstance(scalar, Tensor):
-      return self._tensorNameS(scalar)
-    else:
-      return scalar
 
   @classmethod
   def _tensorName(cls, var):
@@ -1021,10 +1343,46 @@ class UnitTestGenerator(KernelGenerator):
   def _devTensorKernelArgument(self, var, writable):
     if var.tensor.is_compute_constant():
       return self._devTensorName(var)
-    elif writable[var.tensor.baseNameWithNamespace()]:
-      return self._devPtrTensorName(var)
-    else:
-      return f'const_cast<{var.datatype.ctype()} const**>({self._devPtrTensorName(var)})'
+    # A member for the element's data rather than for a table of pointers to
+    # it, where the operand is addressed that way (`OptimizedKernelGenerator`).
+    stars = '*' if self._reachedDirectly(var) else '**'
+    name = self._devTensorName(var) if stars == '*' else self._devPtrTensorName(var)
+    if writable[var.tensor.baseNameWithNamespace()]:
+      return name
+    return f'const_cast<{var.datatype.ctype()} const{stars}>({name})'
+
+  @staticmethod
+  def _element(var):
+    """The parameters `var`'s tensor states, or None where it states none."""
+    return elementAddressing(var.tensor.addressing)
+
+  @classmethod
+  def _reachedDirectly(cls, var):
+    """Whether the kernel takes the element's data, not a table of pointers:
+    a mode that says so, where the default is a pointer of its own."""
+    addressing = var.tensor.addressing
+    mode = AddressingMode.INDIRECT if addressing is None else addressing.mode
+    return mode.pointer_type() == '*'
+
+  @classmethod
+  def _offsetOf(cls, var):
+    """Elements in front of the data, as the tensor's own offset says: the
+    kernel reads at the address it is handed plus this."""
+    element = cls._element(var)
+    return element.offset if element is not None else 0
+
+  @classmethod
+  def _slotsOf(cls, var):
+    """Pointers per cell in the table the kernel reads the element's pointer
+    out of: every one of them the element's, so that any slot reads it."""
+    element = cls._element(var)
+    return element.slots if element is not None else 1
+
+  @classmethod
+  def _devData(cls, var):
+    """Where on the device the element's data starts."""
+    offset = cls._offsetOf(var)
+    return cls._devTensorName(var) + (f' + {offset}' if offset else '')
 
   @classmethod
   def _nameS(cls, var):
@@ -1055,7 +1413,7 @@ class UnitTestGenerator(KernelGenerator):
   def _emitUnpack(self, cpp, var, packedName, denseName, viewName):
     """Copies a tensor out of the layout the kernel stores it in into a dense
     buffer, through the view the initializer generates for it."""
-    shape = var.memoryLayout().shape()
+    shape = var.memoryLayout.shape()
     cpp('{supportNS}::DenseTensorView<{dim},{datatype},{arch.uintTypename}> {viewName}({denseName}, {{{shape}}}, {{{start}}}, {{{stop}}});'.format(
         supportNS = SUPPORT_LIBRARY_NAMESPACE,
         dim=len(shape),
@@ -1064,8 +1422,8 @@ class UnitTestGenerator(KernelGenerator):
         denseName=denseName,
         viewName=viewName,
         shape=', '.join([str(s) for s in shape]),
-        start=', '.join([str(s.start) for s in var.memoryLayout().bbox()]),
-        stop=', '.join([str(s.stop) for s in var.memoryLayout().bbox()])
+        start=', '.join([str(s.start) for s in var.memoryLayout.bbox()]),
+        stop=', '.join([str(s.stop) for s in var.memoryLayout.bbox()])
       )
     )
     prefix = '{}::'.format(var.tensor.namespace) if var.tensor.namespace else ''
@@ -1102,11 +1460,8 @@ class UnitTestGenerator(KernelGenerator):
     what gets filled, so it is what is enumerated.
     """
     seen = {}
-    for pp in cfg:
-      action = pp.action
-      if action is None:
-        continue
-      guard = Guard.coerce(action.condition)
+    for action in cfg:
+      guard = action.getGuard()
       if guard.isAlways() or guard.isNever():
         continue
       for var in guard.variables():
@@ -1119,7 +1474,20 @@ class UnitTestGenerator(KernelGenerator):
       return 1
     return min(2 ** len(conditions), cls.MAX_CASES)
 
-  def generate(self, cpp, namespace, testName, kernelClass, cfg, target, gemm_cfg, testFramework, index=None, attrs=None):
+  @staticmethod
+  def _heldAlike(tensor):
+    """Whether the device holds `tensor`'s data at the addresses the host does.
+
+    What a test copies to the device as it is, byte for byte, has to be. The
+    alignment either promises does not move a number, so it is not asked.
+    """
+    host, device = tensor.memoryLayout(), tensor.deviceLayout()
+    return device is host or (type(device) is type(host) and device == host)
+
+  def generate(self, cpp, namespace, testName, kernelClass, cfg, target, gemm_cfg, testFramework, index=None, attrs=None,
+               deviceLayouts=False):
+    """`deviceLayouts`: the kernel reads its operands as the device holds them
+    (`Tensor.deviceLayout`)."""
     if target == 'gpu':
       if self._arch.backend in ['oneapi', 'acpp', 'hipsycl']:
         # (name queue_op "stream_op" for consistency with the existing C++ interface)
@@ -1154,18 +1522,22 @@ class UnitTestGenerator(KernelGenerator):
 
     use_flags = device_test and attrs is not None and attrs.flags
 
-    scalars = ScalarsSet().visit(cfg)
-    variables = SortedGlobalsList().visit(cfg)
+    # The reference implementation is built before it is written, and what it
+    # fills and hands over is read off it -- so the test names what the kernel
+    # names, statement for statement.
+    factory = UnitTestFactory(cpp, self._arch, self._name, testFramework, self._scalarName)
+    region = self.build(cfg, factory, None, gemm_cfg)
+    scalars = sorted(signature.scalars(region), key=str)
+    variables = signature.globals(region)
     # A by-value operand is a scalar wherever it turns up, as it is in the
     # kernel's signature: the kernel takes its value, and there is no buffer,
     # no init view and no device copy of it. The reference reads it through a
     # buffer of its own like any other operand, filled from that same value.
     byValue = [var for var in variables if var.tensor.isPassedByValue()]
     variables = [var for var in variables if not var.tensor.isPassedByValue()]
-    scalars = {scalar.name(): scalar for scalar in scalars}
-    for var in byValue:
-      scalars.setdefault(var.tensor.name(), var.tensor)
-    scalars = sorted(scalars.values(), key=str)
+    # Whether the kernel has an index list to be handed (`elementIndices`).
+    indexed = device_test and any(self._element(var) is not None and self._element(var).isIndexed()
+                                  for var in variables)
     conditions = self._conditionVariables(cfg)
     # A constant the kernel binds is read in the arrangement it was generated
     # against, which need not be the tensor's own, and only the pool holds it
@@ -1175,6 +1547,17 @@ class UnitTestGenerator(KernelGenerator):
     pooled = lambda var: (var.tensor.is_compute_constant() and not var.writable
                           and str(var) not in guards)
     bindPool = any(not var.tensor.isPassedAsArgument() or pooled(var) for var in variables)
+    if device_test and deviceLayouts:
+      # The test fills every operand as the host holds it and copies it over
+      # as it is. A constant the kernel binds comes from the pool in the
+      # arrangement the kernel reads; anything else has to be held alike, or
+      # the kernel would read the host's numbers at the device's addresses.
+      for var in variables:
+        if var.tensor.isPassedAsArgument() and not pooled(var) and not self._heldAlike(var.tensor):
+          raise NotImplementedError(
+            f'The device test of {kernelClass} would copy {var.tensor.name()} to the device as '
+            f'the host holds it, and the kernel reads it as the device does, which differs. '
+            f'Generate without unit tests for now.')
     kernel_prefix = '{}::'.format(namespace) if namespace else ''
     with cpp.Function(**testFramework.functionArgs(testName)):
       # A guarded kernel is several kernels: which statements run depends on
@@ -1189,8 +1572,6 @@ class UnitTestGenerator(KernelGenerator):
       loop = cpp.For(f'int {self.CASE_VAR} = 0; {self.CASE_VAR} < {cases}; ++{self.CASE_VAR}') \
              if cases > 1 else contextlib.nullcontext()
       with loop:
-       factory = UnitTestFactory(cpp, self._arch, self._name, testFramework)
-
        conditionBit = {str(var): i for i, var in enumerate(conditions)}
        for i,scalar in enumerate(scalars):
          bit = conditionBit.get(scalar.name())
@@ -1205,7 +1586,7 @@ class UnitTestGenerator(KernelGenerator):
          factory.tensor(var.tensor, self._tensorName(var),
                         caseVar=self.CASE_VAR if (bit is not None and cases > 1) else None,
                         caseBit=bit)
-         factory.temporary(self._name(var), var.memoryLayout().requiredReals(), var.datatype, iniZero=True)
+         factory.temporary(self._name(var), var.memoryLayout.requiredReals(), var.datatype, iniZero=True)
          self._emitUnpack(cpp, var, self._tensorName(var), self._name(var),
                           self._viewName(var))
          cpp.emptyline()
@@ -1236,11 +1617,32 @@ class UnitTestGenerator(KernelGenerator):
            cpp(f'unsigned {self.FLAGS_MEM}[1] = {{1}};')
            data_malloc(self.DEV_FLAGS_MEM, f'sizeof({self.FLAGS_MEM})', 'unsigned*', self.STREAM)
          for var in variables:
-           data_malloc(self._devTensorName(var), f'sizeof({self._tensorName(var)})', f'{var.datatype.ctype()}*', self.STREAM)
-           data_malloc(self._devPtrTensorName(var), f'sizeof({var.datatype.ctype()}*)', f'{var.datatype.ctype()}**', self.STREAM)
+           ctype = var.datatype.ctype()
+           # Room in front of the data for the offset the tensor states, and a
+           # pointer per slot of the table where it reads one of several.
+           offset, slots = self._offsetOf(var), self._slotsOf(var)
+           data_malloc(self._devTensorName(var),
+                       f'sizeof({self._tensorName(var)})' + (f' + {offset} * sizeof({ctype})' if offset else ''),
+                       f'{ctype}*', self.STREAM)
+           data_malloc(self._devPtrTensorName(var),
+                       f'sizeof({ctype}*)' if slots == 1 else f'{slots} * sizeof({ctype}*)',
+                       f'{ctype}**', self.STREAM)
+         if indexed:
+           # One element, the first cell of every indexed operand.
+           cpp(f'unsigned {self.INDICES_MEM}[1] = {{0}};')
+           data_malloc(self.DEV_INDICES_MEM, f'sizeof({self.INDICES_MEM})', 'unsigned*', self.STREAM)
          for var in variables:
-           data_memcpy(self._devTensorName(var), self._tensorName(var), f'sizeof({self._tensorName(var)})', self.STREAM)
-           data_memcpy(self._devPtrTensorName(var), f'&{self._devTensorName(var)}', f'sizeof({var.datatype.ctype()}*)', self.STREAM)
+           ctype = var.datatype.ctype()
+           data_memcpy(self._devData(var), self._tensorName(var), f'sizeof({self._tensorName(var)})', self.STREAM)
+           slots = self._slotsOf(var)
+           if slots == 1:
+             data_memcpy(self._devPtrTensorName(var), f'&{self._devTensorName(var)}', f'sizeof({ctype}*)', self.STREAM)
+           else:
+             table = f'_ptrs_{self._tensorName(var)}'
+             cpp('{}* {}[{}] = {{{}}};'.format(ctype, table, slots, ', '.join([self._devTensorName(var)] * slots)))
+             data_memcpy(self._devPtrTensorName(var), table, f'sizeof({table})', self.STREAM)
+         if indexed:
+           data_memcpy(self.DEV_INDICES_MEM, self.INDICES_MEM, f'sizeof({self.INDICES_MEM})', self.STREAM)
          if use_flags:
            data_memcpy(self.DEV_FLAGS_MEM, self.FLAGS_MEM, f'sizeof({self.FLAGS_MEM})', self.STREAM)
          if bindPool:
@@ -1286,6 +1688,20 @@ class UnitTestGenerator(KernelGenerator):
          cpp( f'{self.KERNEL_VAR}.numElements = 1;' )
          cpp( f'{self.KERNEL_VAR}.linearAllocator.initialize({self.TMP_MEM}, {self.TMP_SIZE});' )
          cpp( f'{self.KERNEL_VAR}.streamPtr = reinterpret_cast<void*>({self.STREAM});' )
+         if indexed:
+           cpp( f'{self.KERNEL_VAR}.{BatchedOperationsAux.ELEMENT_INDICES_NAME} = {self.DEV_INDICES_MEM};' )
+         # A stride the caller sets: one element is all there is, so any that
+         # is not zero reads it; the size of one is as good as any. A slot the
+         # caller sets: the first, which like every other holds the element.
+         for var in variables:
+           element = self._element(var)
+           if element is None:
+             continue
+           for parameter, value in (('stride', var.memoryLayout.requiredReals()), ('slot', 0)):
+             if element.isRuntime(parameter):
+               cpp('{}.{}{} = {};'.format(self.KERNEL_VAR,
+                                          BatchedOperationsAux.parameterName(parameter, var.tensor.baseNameWithNamespace()),
+                                          self._groupIndex(var.tensor), value))
          if use_flags:
            cpp( f'{self.KERNEL_VAR}.{BatchedOperationsAux.FLAGS_NAME} = {self.DEV_FLAGS_MEM};' )
 
@@ -1296,13 +1712,15 @@ class UnitTestGenerator(KernelGenerator):
          stream_wait(self.STREAM)
          for var in variables:
            if var.writable:
-             data_memcpy(self._tensorName(var), self._devTensorName(var), f'sizeof({self._tensorName(var)})', self.STREAM)
+             data_memcpy(self._tensorName(var), self._devData(var), f'sizeof({self._tensorName(var)})', self.STREAM)
          stream_wait(self.STREAM)
          data_free(self.TMP_MEM, self.STREAM)
          if use_flags:
            data_free(self.DEV_FLAGS_MEM, self.STREAM)
          if bindPool:
            data_free(self.DEV_POOL_MEM, self.STREAM)
+         if indexed:
+           data_free(self.DEV_INDICES_MEM, self.STREAM)
          for var in variables:
            data_free(self._devPtrTensorName(var), self.STREAM)
            data_free(self._devTensorName(var), self.STREAM)
@@ -1310,13 +1728,14 @@ class UnitTestGenerator(KernelGenerator):
          stream_delete(self.STREAM)
          cpp.emptyline()
 
-       super().generate(cpp, cfg, factory, None, gemm_cfg)
+       self._generateScalarPrologue(cpp, region)
+       self.emit(cpp, region, factory, None, gemm_cfg)
 
        for var in variables:
          if var.writable:
            layout = var.tensor.memoryLayout()
            if isinstance(layout, DenseMemoryLayout):
-             factory.compare(var, Variable(self._tensorName(var), False, layout, datatype=var.datatype))
+             factory.compare(var, TensorDescription(self._tensorName(var), layout, None, datatype=var.datatype))
            else:
              # A tensor the kernel stores packed has no address for the entries
              # its pattern leaves out, so the comparison cannot walk it the way
@@ -1325,10 +1744,10 @@ class UnitTestGenerator(KernelGenerator):
              # against dense -- which also checks that the entries outside the
              # pattern are the zeros the reference computes for them.
              unpacked = self._cmpName(var)
-             factory.temporary(unpacked, var.memoryLayout().requiredReals(), var.datatype, iniZero=True)
+             factory.temporary(unpacked, var.memoryLayout.requiredReals(), var.datatype, iniZero=True)
              self._emitUnpack(cpp, var, self._tensorName(var), unpacked,
                               self._cmpViewName(var))
-             factory.compare(var, Variable(unpacked, False, var.memoryLayout(), datatype=var.datatype))
+             factory.compare(var, TensorDescription(unpacked, var.memoryLayout, None, datatype=var.datatype))
 
        factory.freeTmp()
 
@@ -1723,6 +2142,8 @@ class InitializerGenerator(object):
               if len(groupSize) == 0:
                 header('return {};'.format(self.SIZE_NAME))
               else:
+                with header.PPIfdef(LOCAL_TABLES):
+                  self._sizes(header, '', tensors, groupSize, static=False)
                 header('return {}[{}({})];'.format(self.SIZE_NAME, self.INDEX_FUN_NAME, ', '.join(args)))
             if len(groupSize) > 0:
               header('template<typename T>')
@@ -1899,9 +2320,12 @@ class InitializerGenerator(object):
 
   def _tensor(self, cpp, name, tensors, groupSize, declarationOnly):
     shape = {group: tensor.shape() for group,tensor in tensors.items()}
-    size = {group: [tensor.memoryLayout().requiredReals()] for group,tensor in tensors.items()}
     self._array(cpp, self._numberType, name + self.SHAPE_NAME, shape, groupSize, declarationOnly)
-    self._array(cpp, self._numberType, name + self.SIZE_NAME, size, groupSize, declarationOnly, alwaysArray=False)
+    self._sizes(cpp, name, tensors, groupSize, declarationOnly)
+
+  def _sizes(self, cpp, name, tensors, groupSize, declarationOnly=False, static=True):
+    size = {group: [tensor.memoryLayout().requiredReals()] for group,tensor in tensors.items()}
+    self._array(cpp, self._numberType, name + self.SIZE_NAME, size, groupSize, declarationOnly, alwaysArray=False, static=static)
 
   def _init(self, cpp, baseName, baseNameWithoutNamespace, name, tensors, declarationOnly):
     groupSize = self._groupSize[baseName]

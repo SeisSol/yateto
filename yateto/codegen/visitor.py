@@ -7,7 +7,7 @@ from functools import reduce
 from io import StringIO
 from ..memory import DenseMemoryLayout, PreparedImage
 from .. import aspp
-from ..guard import Guard
+from ..guard import Bit, Guard
 from .. import ir
 from .arrangement import Arrangement, layoutTag
 from .code import Block, Cpp
@@ -102,6 +102,10 @@ class KernelGenerator(object):
     """What the generated code calls a scalar that the caller sets."""
     return scalar.name()
 
+  def _conditionName(self, var):
+    """What the generated code calls a condition that a guard reads."""
+    return str(var)
+
   def _generateScalarPrologue(self, cpp, region):
     """Compute every scalar-only expression up front.
 
@@ -114,6 +118,23 @@ class KernelGenerator(object):
       datatype = scalar.getDatatype(self._arch)
       value = scalar.expression.ccode(self._arch, self._scalarName)
       cpp(f'{datatype.ctype()} const {scalar.name()} = {value};')
+
+  def _operandName(self, operand):
+    """What the generated code calls an operand."""
+    return operand.name
+
+  def _generateChoices(self, cpp, region, factory):
+    """Find the members of families that the kernel reads, up front: neither
+    the family nor the number changes while it runs."""
+    for member in signature.chosen(region):
+      if factory.choose(member):
+        family, number = member.chosenFrom
+        cpp('{ctype} const* const {name} = {family} + {distance} * static_cast<std::size_t>({number}[0]);'.format(
+          ctype=member.datatype.ctype(),
+          name=self._operandName(member),
+          family=self._operandName(family),
+          distance=family.memoryLayout.stridei(-1),
+          number=self._operandName(number)))
 
   def build(self, cfg, factory, routineCache, gemm_cfg):
     """The kernel as one region, stated over tensors.
@@ -168,7 +189,7 @@ class KernelGenerator(object):
         cpp(f'{name} = reinterpret_cast<{datatypes[name].ctype()}*>'
             f'({self._bufferName(shares[name])});')
 
-    ir.CppEmitter(cpp, routineCache).emit(region)
+    ir.CppEmitter(cpp, routineCache, conditionName=self._conditionName).emit(region)
 
     # after the emission, as a backend that writes its statement itself says
     # what it issued when it does
@@ -376,6 +397,7 @@ class OptimizedKernelGenerator(KernelGenerator):
       prefetchTensors = signature.prefetch(region)
 
       self._generateScalarPrologue(fcpp, region)
+      self._generateChoices(fcpp, region, factory)
       hwFlops, tmp_memory = self.emit(fcpp, region, factory, self._routineCache,
                                       gemm_cfg, issuedFlops)
       factory.post_generate(self._routineCache)
@@ -536,7 +558,8 @@ class OptimizedKernelGenerator(KernelGenerator):
     users = collections.defaultdict(list)
     for action in cfg:
       for var in action.result.variables() | action.variables():
-        users[var].append(action.getGuard())
+        for source in var.sources():
+          users[source].append(action.getGuard())
       for var in action.guardVariables():
         users[var].append(Guard.always())
     guards = {var.tensor.nameWithNamespace(): guards for var, guards in users.items() if var.isGlobal()}
@@ -1324,6 +1347,13 @@ class UnitTestGenerator(KernelGenerator):
     # the test holds every member of a family in a variable of its own
     return self._tensorNameS(scalar)
 
+  def _conditionName(self, var):
+    # and so it does with a condition
+    return self._tensorName(var)
+
+  def _operandName(self, operand):
+    return self._name(operand)
+
   @classmethod
   def _tensorName(cls, var):
     if var.isLocal():
@@ -1453,8 +1483,9 @@ class UnitTestGenerator(KernelGenerator):
     return '({})'.format(gstr) if gstr else ''
 
   @staticmethod
-  def _conditionVariables(cfg):
-    """The values the kernel's guards read, in a stable order.
+  def _conditions(cfg):
+    """The conditions of the kernel's guards, variables or bits of them, in a
+    stable order.
 
     A condition may be written inside the kernel, in which case its later
     reads are a different value under the same variable; the variable is
@@ -1465,8 +1496,8 @@ class UnitTestGenerator(KernelGenerator):
       guard = action.getGuard()
       if guard.isAlways() or guard.isNever():
         continue
-      for var in guard.variables():
-        seen.setdefault(str(var), var)
+      for condition, _, _ in guard.literals():
+        seen.setdefault(str(condition), condition)
     return [seen[name] for name in sorted(seen)]
 
   @classmethod
@@ -1474,6 +1505,16 @@ class UnitTestGenerator(KernelGenerator):
     if not conditions:
       return 1
     return min(2 ** len(conditions), cls.MAX_CASES)
+
+  @classmethod
+  def _conditionBits(cls, conditions):
+    """Which bit of the number of a case says whether a condition holds there.
+
+    With more conditions than the cases tell apart, several share a bit, so
+    that every one of them holds in some cases and does not in others.
+    """
+    bits = cls._conditionCases(conditions).bit_length() - 1
+    return {str(var): i % bits for i, var in enumerate(conditions)}
 
   @staticmethod
   def _heldAlike(tensor):
@@ -1539,12 +1580,15 @@ class UnitTestGenerator(KernelGenerator):
     # Whether the kernel has an index list to be handed (`elementIndices`).
     indexed = device_test and any(self._element(var) is not None and self._element(var).isIndexed()
                                   for var in variables)
-    conditions = self._conditionVariables(cfg)
+    conditions = self._conditions(cfg)
     # A constant the kernel binds is read in the arrangement it was generated
     # against, which need not be the tensor's own, and only the pool holds it
     # that way. A condition is not one of them even where it carries values:
     # the test runs every case of it, and the kernel has to see each.
-    guards = {str(var) for var in conditions}
+    guards = {str(Bit.variableOf(condition)) for condition in conditions}
+    # how many members there are to choose from, by the numbers that choose
+    members = {number.name: family.tensor.shape()[-1]
+               for family, number in (member.chosenFrom for member in signature.chosen(region))}
     pooled = lambda var: (var.tensor.is_compute_constant() and not var.writable
                           and str(var) not in guards)
     bindPool = any(not var.tensor.isPassedAsArgument() or pooled(var) for var in variables)
@@ -1573,7 +1617,12 @@ class UnitTestGenerator(KernelGenerator):
       loop = cpp.For(f'int {self.CASE_VAR} = 0; {self.CASE_VAR} < {cases}; ++{self.CASE_VAR}') \
              if cases > 1 else contextlib.nullcontext()
       with loop:
-       conditionBit = {str(var): i for i, var in enumerate(conditions)}
+       conditionBit = self._conditionBits(conditions)
+       # of a number, each of the bits that somebody asks for
+       for condition in conditions:
+         if isinstance(condition, Bit):
+           conditionBit.setdefault(str(condition.variable), {})[condition.position] = \
+             conditionBit[str(condition)]
        for i,scalar in enumerate(scalars):
          bit = conditionBit.get(scalar.name())
          value = (f'(({self.CASE_VAR} >> {bit}) & 1) != 0' if bit is not None and cases > 1
@@ -1586,7 +1635,7 @@ class UnitTestGenerator(KernelGenerator):
          bit = conditionBit.get(str(var))
          factory.tensor(var.tensor, self._tensorName(var),
                         caseVar=self.CASE_VAR if (bit is not None and cases > 1) else None,
-                        caseBit=bit)
+                        caseBit=bit, members=members.get(var.name))
          factory.temporary(self._name(var), var.memoryLayout.requiredReals(), var.datatype, iniZero=True)
          self._emitUnpack(cpp, var, self._tensorName(var), self._name(var),
                           self._viewName(var))
@@ -1622,6 +1671,14 @@ class UnitTestGenerator(KernelGenerator):
            # Room in front of the data for the offset the tensor states, and a
            # pointer per slot of the table where it reads one of several.
            offset, slots = self._offsetOf(var), self._slotsOf(var)
+           if var.tensor.attributes().room(offset, var.datatype) != offset:
+             # The memory a device hands out begins with a block, so the data
+             # behind the offset would not, which the tensor claims.
+             raise NotImplementedError(
+               f'The device test of {kernelClass} would hand it {var.tensor.name()} at an address '
+               f'that is no multiple of {var.tensor.attributes().padded} bytes, as the tensor claims '
+               f'(padded): its data lies {offset} entries behind the pointer. Generate without '
+               f'unit tests for now.')
            data_malloc(self._devTensorName(var),
                        f'sizeof({self._tensorName(var)})' + (f' + {offset} * sizeof({ctype})' if offset else ''),
                        f'{ctype}*', self.STREAM)
@@ -1698,7 +1755,8 @@ class UnitTestGenerator(KernelGenerator):
            element = self._element(var)
            if element is None:
              continue
-           for parameter, value in (('stride', var.memoryLayout.requiredReals()), ('slot', 0)):
+           room = var.tensor.attributes().room(var.memoryLayout.requiredReals(), var.datatype)
+           for parameter, value in (('stride', room), ('slot', 0)):
              if element.isRuntime(parameter):
                cpp('{}.{}{} = {};'.format(self.KERNEL_VAR,
                                           BatchedOperationsAux.parameterName(parameter, var.tensor.baseNameWithNamespace()),
@@ -1730,6 +1788,7 @@ class UnitTestGenerator(KernelGenerator):
          cpp.emptyline()
 
        self._generateScalarPrologue(cpp, region)
+       self._generateChoices(cpp, region, factory)
        self.emit(cpp, region, factory, None, gemm_cfg)
 
        for var in variables:

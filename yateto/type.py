@@ -589,6 +589,17 @@ class TensorAttributes:
   of a damage or a plasticity model, must not claim it, and neither can a
   temporary, which lives for one call.
 
+  `padded` says what lies behind the data. `32` claims that what every
+  element of the batch has of this tensor begins at a multiple of 32 bytes,
+  wherever the kernel is told to find it, and that the memory is the tensor's
+  up to the next multiple of 32 bytes behind its last entry: nobody reads
+  what is there, so a kernel may write over it. A device moves its memory in
+  blocks of such a size, and one that a kernel fills costs it much less than
+  one of which it has to keep a part. Without the claim, what follows may be
+  the data of the next element, and stays as it is. Whoever allocates the
+  data has to see to it; the size of the tensor does not change. A temporary
+  is the kernel's own already, so there is nothing to claim.
+
   Every attribute so far *permits*: it allows an optimization and asks for
   none, so a generator that ignores it builds the kernel it built before,
   which is correct. That is why they travel outside the interface version,
@@ -602,8 +613,9 @@ class TensorAttributes:
   """
 
   TEMPORAL = 'temporal'
+  PADDED = 'padded'
   #: The attributes, and the values each one takes.
-  KNOWN = {TEMPORAL: ('invariant',)}
+  KNOWN = {TEMPORAL: ('invariant',), PADDED: (16, 32, 64, 128)}
 
   def __init__(self, attrs=None):
     attrs = dict(attrs) if attrs else {}
@@ -623,6 +635,20 @@ class TensorAttributes:
   def timeInvariant(self):
     """Whether the data is claimed not to change over the time loop."""
     return self._attrs.get(self.TEMPORAL) == 'invariant'
+
+  @property
+  def padded(self):
+    """The size of the blocks of bytes, the first of which begins with the data,
+    that belong to it as a whole. None, if there is no claim."""
+    return self._attrs.get(self.PADDED)
+
+  def room(self, entries, datatype):
+    """How many entries of `datatype` belong to a tensor that stores `entries`:
+    these, and up to the end of the last block, where that is claimed."""
+    if self.padded is None:
+      return entries
+    block = max(1, self.padded // datatype.size())
+    return -(-entries // block) * block
 
   def as_dict(self):
     """The attributes as the external code generators get them.
@@ -834,6 +860,10 @@ class Tensor(IdentifiedType):
       # there is no time loop for it to be invariant over.
       raise ValueError(f'{self._name} is a temporary; it cannot claim to stay '
                        f'the same over the time loop.')
+    if attributes.padded is not None and self.temporary:
+      # Where it lies, and what lies behind it, is the generator's to say.
+      raise ValueError(f'{self._name} is a temporary; there is no memory of the '
+                       f'caller behind it to claim.')
     self._attrs = attributes
 
   def _setSparsityPattern(self, spp, setOnlyGroupSpp=False):
@@ -858,6 +888,15 @@ class Tensor(IdentifiedType):
   def __getitem__(self, indexNames):
     from .ast.node import IndexedTensor
     return IndexedTensor(self, indexNames)
+
+  def chosen(self, position):
+    """The member of this family that the number `position` picks while the kernel runs, see
+    `ChosenTensor`: `family.chosen(number)['ij']` where the family has the indices `ijk`."""
+    return ChosenTensor(self, position)
+
+  def sources(self):
+    """The tensors a kernel is handed where it reads this one."""
+    return [self]
 
   def shape(self):
     return self._shape
@@ -940,6 +979,68 @@ class Tensor(IdentifiedType):
 
   def __str__(self):
     return '{}: {}'.format(self._name, self._shape)
+
+class ChosenTensor(Tensor):
+  """The member of a family that a number picks while the kernel runs.
+
+  The last axis of the tensor `family` counts the members, and `position` is an
+  integer tensor without axes. Every element of a batch has a number of its own,
+  so the elements of one launch can read different members.
+
+  A statement takes the member for a tensor like any other. It has entries where
+  any of the members has one, and it has no values, also where the family has: no
+  one knows which until there is a number.
+
+  A kernel is handed the family and the number (`sources`). On the host it finds
+  the member before it does anything else. On the device that is up to the
+  exporter (`ExportGenerator`, `offset_from`); the generators for the device that
+  do without one know a single place for an operand and refuse this one.
+  """
+
+  def __init__(self, family, position):
+    for source in (family, position):
+      if source.temporary:
+        raise ValueError(f'{source.name()} is a temporary, and a member is chosen before the '
+                         f'kernel has computed anything.')
+    if family.rank() == 0:
+      raise ValueError(f'{family.name()} has no axis that could count its members.')
+    if position.rank() != 0 or position.datatype is None or not position.datatype.isInteger():
+      raise ValueError(f'A member of {family.name()} is chosen by an integer without axes, and '
+                       f'{position.name()} has the shape {position.shape()} and the data type '
+                       f'{position.datatype}.')
+    if position.isPassedByValue():
+      raise ValueError(f'{position.name()} is passed by value, which makes it the same for every '
+                       f'element. A member is chosen by a number that each element has in memory.')
+
+    names = [family.baseName(), *family.group(), position.baseName(), *position.group()]
+    super().__init__('_'.join(str(name) for name in names),
+                     family.shape()[:-1],
+                     spp=np.any(family.spp().as_ndarray(), axis=-1),
+                     namespace=family.namespace,
+                     datatype=family.datatype)
+    self.family = family
+    self.position = position
+
+  def _memberOf(self, layout):
+    """How a member lies in the family, which is stored member after member."""
+    if type(layout) is not DenseMemoryLayout or layout.bboxi(-1).start != 0 \
+       or layout.bboxi(-1).stop != layout.shape()[-1]:
+      raise NotImplementedError(f'{self.family.name()} is stored as {layout}, which does not have '
+                                f'every member in a place that its number says.')
+    return layout.withoutLastAxis()
+
+  # The layouts are asked of the family each time, as one may still set them there.
+  def memoryLayout(self):
+    return self._memberOf(self.family.memoryLayout())
+
+  def deviceLayout(self):
+    return self._memberOf(self.family.deviceLayout())
+
+  def layoutFor(self, device):
+    return self.deviceLayout() if device else self.memoryLayout()
+
+  def sources(self):
+    return [self.family, self.position]
 
 class ScalarExpression:
   """A computation over scalars, evaluated before any kernel call.

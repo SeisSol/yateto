@@ -13,7 +13,7 @@ from yateto import Generator, Tensor
 from yateto.codegen.conditional import ConditionalCount, conditionNames
 from yateto.description import TensorDescription
 from yateto.gemm_configuration import GeneratorCollection
-from yateto.guard import Guard
+from yateto.guard import Bit, Guard
 from yateto.type import Datatype
 
 import yateto.functions as yf
@@ -100,6 +100,14 @@ class TestCount:
         count.add([condition('a', 3)], 2)
         count.add([condition('a(1,2)', 3)], 4)
         assert self.code(count) == '0 + (a ? 1 : 0) + (a_2 ? 2 : 0) + (a_1_2 ? 4 : 0)'
+
+    def test_a_bit_of_a_number_is_named_by_both(self):
+        number = Tensor('number(1)', (), datatype=Datatype.I32)
+        variable = TensorDescription('number(1)', number.memoryLayout(), number.spp(), tensor=number, writable=True)
+        count = ConditionalCount()
+        count.add([Guard.literal(Bit(variable, 0))], 1)
+        count.add([Guard.literal(Bit(variable, 12)) & Guard.literal(Bit(variable, 0))], 2)
+        assert self.code(count) == '0 + (number_1_bit0 ? 1 : 0) + ((number_1_bit0 && number_1_bit12) ? 2 : 0)'
 
 
 def tensors():

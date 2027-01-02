@@ -506,6 +506,38 @@ class TestUnitTests:
         assert 'double* _ptrs_nb[4] = {_dev_nb, _dev_nb, _dev_nb, _dev_nb};' in test
         assert 'cudaFree(_dev_elementIndices);' in test
 
+    def test_the_data_have_the_room_a_tensor_claims(self, tmp_path):
+        # 15 doubles fill three blocks of 32 bytes and all but one entry of a
+        # fourth, which the kernel may write over as well.
+        def build(g):
+            Q = Tensor('Q', (5, 3), addressing=indexed())
+            out = Tensor('out', (5, 3), addressing=strided(stride=RUNTIME), attrs={'padded': 32})
+            g.add('k', out['ij'] <= Q['ij'], target='gpu')
+
+        _, files = exportAll(build, tmp_path)
+        test = files['test-kernel.cpp']
+        assert 'double out[16] ;' in test
+        assert 'double Q[15] ;' in test
+        assert 'cudaMalloc(&_dev_out, sizeof(out));' in test
+        # what the reference computes ends where the tensor does
+        assert 'double _ut_out[15]  = {};' in test
+        # an element on from the last one begins with a block, too
+        assert 'krnl.stride_out = 16;' in test
+
+    @pytest.mark.parametrize('offset, fits', [(0, True), (2, False), (4, True)])
+    def test_an_offset_has_to_keep_what_a_tensor_claims(self, tmp_path, offset, fits):
+        def build(g):
+            Q = Tensor('Q', (5, 3), addressing=indexed())
+            out = Tensor('out', (5, 3), addressing=strided(stride=40, offset=offset),
+                         attrs={'padded': 32})
+            g.add('k', out['ij'] <= Q['ij'], target='gpu')
+
+        if fits:
+            exportAll(build, tmp_path)
+        else:
+            with pytest.raises(NotImplementedError, match='no multiple of 32 bytes'):
+                exportAll(build, tmp_path)
+
     @pytest.mark.skipif(shutil.which('nvcc') is None, reason='needs nvcc')
     def test_it_compiles_as_cuda(self, tmp_path):
         gen = tmp_path / 'gen'

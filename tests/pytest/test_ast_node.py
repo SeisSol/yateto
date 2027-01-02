@@ -34,7 +34,7 @@ import pytest
 from yateto import Tensor
 from yateto.ast.indices import Indices
 from yateto import ops
-from yateto.type import Scalar
+from yateto.type import Datatype, Scalar
 from yateto.ast.node import (
     Accumulate,
     Elementwise,
@@ -53,6 +53,7 @@ from yateto.ast.node import (
 )
 from yateto.memory import DenseMemoryLayout
 from yateto import aspp
+import yateto.functions as yf
 
 
 # ---------------------------------------------------------------------------
@@ -273,6 +274,29 @@ class TestAssign:
         assert isinstance(bad, Assign)
         with pytest.raises(ValueError, match="must be an IndexedTensor"):
             bad.setChildren([A["ij"] * B["ij"], C["ij"]])
+
+    def test_a_condition_can_be_a_bit_of_a_number(self, square_tensors):
+        A, B = square_tensors["A"], square_tensors["B"]
+        number = Tensor("number", (), datatype=Datatype.I32)
+        kernel = yf.assignIf(yf.bit(number[""], 7), A["ij"], B["ij"])
+        assert kernel.bit() == 7
+        # the number is read like any other condition
+        assert kernel.condition().name() == "number"
+        assert len(kernel) == 3
+        assert yf.assignIf(number[""], A["ij"], B["ij"]).bit() is None
+        assert (A["ij"] <= B["ij"]).bit() is None
+
+    @pytest.mark.parametrize("shape, datatype, position, message", [
+        ((), Datatype.I32, 32, "the bits 0 to 31"),
+        ((), Datatype.I64, -1, "the bits 0 to 63"),
+        ((), Datatype.BOOL, 0, "of the type bool"),
+        ((), Datatype.F32, 0, "of the type f32"),
+        ((3,), Datatype.I32, 0, "without axes"),
+    ])
+    def test_what_has_no_such_bit(self, shape, datatype, position, message):
+        number = Tensor("number", shape, datatype=datatype)
+        with pytest.raises(ValueError, match=message):
+            yf.bit(number["i" * len(shape)], position)
 
     def test_assign_flops_are_zero(self, square_tensors):
         A, B = square_tensors["A"], square_tensors["B"]

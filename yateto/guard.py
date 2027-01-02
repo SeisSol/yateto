@@ -1,15 +1,37 @@
 """The condition a statement runs under."""
 
+import typing
+
 from .ast.indices import Indices
+
+
+class Bit(typing.NamedTuple):
+  """A bit of an integer as a condition, which holds where the bit is set.
+
+  It stands where a literal has its variable otherwise, so two bits of one
+  number are two conditions. The bits count from the lowest one.
+  """
+
+  variable: typing.Any
+  position: int
+
+  def __str__(self):
+    return f'{self.variable}.{self.position}'
+
+  @staticmethod
+  def variableOf(condition):
+    """What a condition is read from: a bit from its number."""
+    return condition.variable if isinstance(condition, Bit) else condition
 
 
 class Guard:
   """A conjunction of literals over condition values.
 
-  A literal is a ``(variable, version)`` pair mapped to the polarity the value
-  must have. Versions matter because a condition tensor may be written inside
-  the kernel: two reads separated by a write denote different values and must
-  not be treated as the same literal.
+  A literal is a ``(condition, version)`` pair mapped to the polarity the value
+  must have; the condition is a variable, or a `Bit` of one. Versions matter
+  because a condition tensor may be written inside the kernel: two reads
+  separated by a write denote different values and must not be treated as the
+  same literal.
 
   Guards form a meet-semilattice under conjunction. That is all the guard
   language needs -- ``assignIf`` produces a single positive literal, and nesting
@@ -33,8 +55,8 @@ class Guard:
     return cls(never=True)
 
   @classmethod
-  def literal(cls, variable, version=0, polarity=True):
-    return cls({(variable, version): polarity})
+  def literal(cls, condition, version=0, polarity=True):
+    return cls({(condition, version): polarity})
 
   @classmethod
   def coerce(cls, value):
@@ -92,7 +114,7 @@ class Guard:
                for key, polarity in other._literals.items())
 
   def literals(self):
-    """The literals as ``(variable, version, polarity)`` triples, in a stable order."""
+    """The literals as ``(condition, version, polarity)`` triples, in a stable order."""
     return [(var, version, polarity)
             for (var, version), polarity in sorted(self._literals.items(),
                                                    key=lambda kv: (str(kv[0][0]), kv[0][1]))]
@@ -104,7 +126,7 @@ class Guard:
     something the generated code reads: it has storage, a datatype and a
     liveness, and every one of those is asked of it somewhere.
     """
-    return {var for var, _ in self._literals}
+    return {Bit.variableOf(condition) for condition, _ in self._literals}
 
   def _key(self):
     return (self._never, frozenset(self._literals.items()))
@@ -118,14 +140,18 @@ class Guard:
   def __bool__(self):
     raise TypeError('A Guard is not a bool; use isAlways()/isNever()/implies().')
 
-  def ccode(self):
+  def ccode(self, nameOf=str):
+    """The guard as an expression; `nameOf` says what the code calls a condition."""
     if self.isAlways():
       return 'true'
     if self.isNever():
       return 'false'
-    # a by-value operand is named directly, a by-pointer one is dereferenced
-    printvar = lambda var: f'{var}' if var.isPassedByValue() \
-                           else f'{var}[{var.memoryLayout.addressString(Indices())}]'
+    def printvar(var):
+      if isinstance(var, Bit):
+        return f'(({printvar(var.variable)} >> {var.position}) & 1)'
+      # a by-value operand is named directly, a by-pointer one is dereferenced
+      return nameOf(var) if var.isPassedByValue() \
+             else f'{nameOf(var)}[{var.memoryLayout.addressString(Indices())}]'
     formatlit = lambda var, polarity: printvar(var) if polarity else f'!{printvar(var)}'
     # In the order in which the literals were joined: a condition that is computed
     # under another one stands behind it (see visit_Assign), so that nobody reads

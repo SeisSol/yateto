@@ -4,7 +4,7 @@ from ..memory import DenseMemoryLayout
 from .indices import BoundingBox, Indices, LoGCost
 from abc import ABC, abstractmethod
 from .. import aspp
-from ..type import AddressingMode, Tensor, derivedScalar
+from ..type import AddressingMode, Datatype, Tensor, derivedScalar
 from .. import ops
 import numpy as np
 
@@ -394,8 +394,41 @@ class BinOp(Op):
       raise ValueError('BinOp node must have exactly 2 children.')
     super().setChildren(children)
 
+class BitOf(object):
+  """A bit of an integer that a kernel is handed, as the condition of an
+  assignment (`yateto.functions.assignIf`): it holds where the bit is set.
+
+  A kernel with many conditions then reads one number for all of them. The bits
+  count from the lowest one. This is no value: nothing but an assignment takes
+  it.
+  """
+
+  WIDTHS = {Datatype.I32: 32, Datatype.I64: 64}
+
+  def __init__(self, number, position):
+    if not isinstance(number, IndexedTensor) or len(number.indices) != 0:
+      raise ValueError(f'Only a tensor without axes has bits to ask for, not {number}.')
+    width = self.WIDTHS.get(number.tensor.datatype)
+    if width is None:
+      raise ValueError(f'"{number.name()}" has no bits to ask for: it is of the type '
+                       f'{number.tensor.datatype}, and not one of '
+                       f'{", ".join(str(datatype) for datatype in self.WIDTHS)}.')
+    if not 0 <= position < width:
+      raise ValueError(f'"{number.name()}" has the bits 0 to {width - 1}, and no bit {position}.')
+    self.number = number
+    self.position = position
+
+  def __str__(self):
+    return f'bit {self.position} of {self.number}'
+
 class Assign(Op):
   def __init__(self, lTerm, rTerm, condition=True):
+    # the number is what the statement reads, like any other condition
+    self._bit = None
+    if isinstance(condition, BitOf):
+      self._bit = condition.position
+      condition = condition.number
+
     if isinstance(condition, Node):
       super().__init__(lTerm, rTerm, condition)
     else:
@@ -430,6 +463,10 @@ class Assign(Op):
   def condition(self):
     return self._condition
 
+  def bit(self):
+    """Which bit of the condition has to be set; None where all of it counts."""
+    return self._bit
+
   def setChildren(self, children):
     self._checkLeftTerm(children[0])
     super().setChildren(children)
@@ -445,6 +482,8 @@ class Assign(Op):
     selfname = type(self).__name__
     indices = self.indices if self.indices is not None else '<not deduced>'
     condition = '' if isinstance(self.condition(), bool) and self.condition() else f' if {self.condition()}'
+    if self._bit is not None:
+      condition += f'.{self._bit}'
     return f'{selfname}[{indices}]: {self.leftTerm()} <- {self.rightTerm()}{condition}'
 
 class Permute(UnaryOp):

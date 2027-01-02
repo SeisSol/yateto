@@ -8,7 +8,7 @@ from .common import forLoops, INDEX_PREFIX, TensorDescription, IndexedTensorDesc
 from . import copyscaleadd, log, fused_gemms, elementwise, reduction, gemm
 from .gemm.generic import Generic as GenericGemm
 from ..type import Datatype, AddressingMode, DerivedScalar, RUNTIME, Scalar, Tensor, elementAddressing
-from ..guard import Guard
+from ..guard import Bit, Guard
 from .. import ir
 from ..ops import Add, Mul
 
@@ -90,6 +90,22 @@ class KernelFactory(object):
 
   def generic_create(self, term, *args):
     raise NotImplementedError(f'{type(self).__name__} writes no {term.kind}.')
+
+  def choose(self, member):
+    """Whether the kernel is to point at the chosen member of a family before
+    anything else, so that the generators here read it like any operand.
+
+    A kernel for the device has no such place: its elements choose each on its
+    own, and the external kernels take the operands as they are for all of them.
+    """
+    family, number = member.chosenFrom
+    if self._target == 'gpu':
+      raise NotImplementedError(
+        f'A kernel for the device would read a member of {family.name} that each element chooses '
+        f'by {number.name}, which only an exporter can (TensorForge).')
+    if not family.tensor.isPassedAsArgument():
+      self.inMemory.setdefault(family.tensor.nameWithNamespace(), set()).add('choice of a member')
+    return True
 
   def temporary(self, bufname, size, datatype, iniZero=False, memory=list()):
     """`size` is an element count of `datatype` (bytes when datatype is None)."""
@@ -713,27 +729,42 @@ class UnitTestFactory(KernelFactory):
       self._cpp(self._testFramework.assertLessThan('sqrt(error/refNorm)', epsMult*self._arch.epsilon))
 
   def tensor(self, node, resultName, maxValue = 512, scale = 1 / 512,
-             caseVar = None, caseBit = None):
+             caseVar = None, caseBit = None, members = None):
     ml = node.memoryLayout()
-    size = ml.requiredReals()
+    stored = ml.requiredReals()
 
     datatype = node.getDatatype(self._arch)
     span = self._valueSpan(datatype, maxValue)
+    # What a tensor claims behind its data (`padded`) has to be there, as the
+    # kernel may write over it.
+    size = node.attributes().room(stored, datatype)
+
+    if members is not None:
+      # A number that chooses one of so many members: no other value means
+      # anything. The next one chooses the next member.
+      self.temporary(resultName, size, datatype, memory=[datatype.literal(self._rand % members)])
+      self._rand += 1
+      return
 
     if caseVar is not None:
       # A condition the kernel is guarded by. Its value is what distinguishes
       # one run of the test from the next, so it comes from the case index
       # rather than from the filling pattern -- which would pick one
-      # assignment and never leave it.
+      # assignment and never leave it. (A number has several conditions, by its
+      # bits.)
+      value = f'(({caseVar} >> {caseBit}) & 1) != 0'
+      if isinstance(caseBit, dict):
+        value = ' | '.join(f'(static_cast<{datatype.ctype()}>(({caseVar} >> {bit}) & 1) << {position})'
+                           for position, bit in sorted(caseBit.items()))
       self.temporary(resultName, size, datatype)
       with self._cpp.For(f'int i = 0; i < {size}; ++i'):
-        self._cpp(f'{resultName}[i] = (({caseVar} >> {caseBit}) & 1) != 0;')
+        self._cpp(f'{resultName}[i] = {value};')
       self._rand += 1
       return
 
     values = node.values()
     spp = node.spp()
-    isDense = spp.count_nonzero() == size
+    isDense = spp.count_nonzero() == stored
     if values is not None:
       # The numbers a tensor carries are the same in every kernel that reads
       # it, so a generator is free to take them from the description instead
@@ -818,7 +849,9 @@ class ExportGenerator:
     (`TensorAttributes`), present only where it states something. Every
     attribute in there permits an optimization and asks for none -- `temporal:
     'invariant'` permits computing what depends on such data alone once,
-    ahead of the time loop -- so an exporter that does not read one builds the
+    ahead of the time loop, and `padded: 32` permits writing over what lies
+    behind the data in whole blocks of 32 bytes -- so an exporter that does not
+    read one builds the
     kernel it built before, which is correct. Being among `attrs` is what
     lists a key as safe to ignore: a reader skips the ones it does not know.
   - what an exporter declares about itself -- `DEVICE_LAYOUTS`, and with it
@@ -908,6 +941,14 @@ class ExportGenerator:
   #: that states a binding is refused, by the name of the tensor.
   OLDEST_VERSION = 7
 
+  #: The version of a kernel with a condition that is a bit of a number: there,
+  #: a literal states `bit`, counted from the lowest one, and holds where that
+  #: bit of its tensor is set (an i32 or i64 without axes). An exporter that
+  #: ignores it takes the number for the condition, which holds wherever any bit
+  #: is set. No other kernel states this version, so an exporter that does not
+  #: speak it still gets those.
+  BITS_VERSION = 11
+
   #: Whether the kernels this exporter generates for the device read the
   #: tensors as the device holds them (`Tensor.deviceLayout`) rather than as
   #: the host does (`Tensor.memoryLayout`).
@@ -957,6 +998,11 @@ class ExportedStatement:
 
 
 class ExportFactory(KernelFactory):
+  def choose(self, member):
+    """Not here: every occurrence states the family and the number, and the
+    far side finds the member."""
+    return False
+
   def acceptsImmediate(self, method, term=None, arguments=()):
     """Always: the description states the values, so the far side decides.
 
@@ -1129,7 +1175,16 @@ class ExportFactory(KernelFactory):
       'tensors': list(self.tensors.values()),
       'operations': self.operations,
     }
-    if self._spoken(self.generator) < ExportGenerator.INTERFACE_VERSION:
+    numbers = {literal['tensor']['name'] for operation in self.operations
+               for literal in operation['condition'] if 'bit' in literal}
+    if numbers:
+      if self._spoken(self.generator) < ExportGenerator.BITS_VERSION:
+        raise RuntimeError(
+          f'{self._speaks(self.generator)}, and would take a condition that is a bit of '
+          f'{", ".join(sorted(numbers))} to hold wherever the number is not zero. That takes '
+          f'version {ExportGenerator.BITS_VERSION}.')
+      description['version'] = ExportGenerator.BITS_VERSION
+    elif self._spoken(self.generator) < ExportGenerator.INTERFACE_VERSION:
       description = self._inVersionSeven(description)
     self.generator.add_kernel(description)
     self.generator.generate(self._cpp, routine_cache)
@@ -1295,7 +1350,25 @@ class ExportFactory(KernelFactory):
     while isinstance(ml, MemoryLayoutView):
       offset = list(ml.relidx(offset))
       ml = ml.base
-    ml = ml.storage()
+    indices = list(tensorIndexed.indices)
+    box = self._logicalBox(tensorIndexed)
+    if tensorIndexed.chosenFrom is None:
+      return self._handleTensor(self._tensor(tensorIndexed), indices, box, offset, sliced)
+
+    # A member of a family: the family, with an axis more that the operation
+    # does not run over. The axis is as long as one entry and starts at the
+    # number of the element.
+    family, number = tensorIndexed.chosenFrom
+    start, stop = box if box is not None else ([0] * len(offset), self._ints(tensorIndexed.memoryLayout.shape()))
+    numbers = self._handleTensor(self._tensor(number), [])
+    return self._handleTensor(self._tensor(family), indices + [number.name],
+                              [start + [0], stop + [1]], offset + [0], True,
+                              [None] * len(offset) + [numbers['name']])
+
+  def _tensor(self, desc):
+    """What there is to say about the tensor behind an operand, whichever part
+    of it is read."""
+    ml = self._storageOf(desc.memoryLayout)
 
     if isinstance(ml, DenseMemoryLayout):
       shape = list(ml.shape())
@@ -1325,18 +1398,18 @@ class ExportFactory(KernelFactory):
       }
     else:
       raise NotImplementedError(
-        f'{tensorIndexed.name} has a {ml.__class__.__name__}, which the '
+        f'{desc.name} has a {ml.__class__.__name__}, which the '
         f'description has no storage kind for.')
 
-    values = self._values(tensorIndexed.values)
+    values = self._values(desc.values)
 
     tensor = {
-      'name': tensorIndexed.name,
-      'addressing': self._handleAddressing(tensorIndexed),
-      'binding': self._binding(tensorIndexed),
-      'residence': self._residence(tensorIndexed),
+      'name': desc.name,
+      'addressing': self._handleAddressing(desc),
+      'binding': self._binding(desc),
+      'residence': self._residence(desc),
       #'eqspp': spp,
-      'datatype': str(tensorIndexed.datatype),
+      'datatype': str(desc.datatype),
       'storage': storage,
       'values': values,
       # What the layout guarantees about the address of a column, in bytes.
@@ -1347,14 +1420,12 @@ class ExportFactory(KernelFactory):
       # made the field differ between two occurrences of one tensor.
       'alignment': self._alignment(ml),
       'flags': {
-        'temporary': tensorIndexed.is_temporary,
-        'constant': tensorIndexed.is_compute_constant
+        'temporary': desc.is_temporary,
+        'constant': desc.is_compute_constant
       }
     }
-    tensor.update(self._attributes(tensorIndexed.attrs))
-
-    return self._handleTensor(tensor, tensorIndexed.indices,
-                              self._logicalBox(tensorIndexed), offset, sliced)
+    tensor.update(self._attributes(desc.attrs))
+    return tensor
 
   @staticmethod
   def _attributes(attrs):
@@ -1716,15 +1787,17 @@ class ExportFactory(KernelFactory):
 
     `version` distinguishes successive values of the same condition tensor; two
     literals over the same tensor at different versions are different values.
+    `bit` is there only where the condition is a bit of the tensor.
     """
     guard = Guard.coerce(condition)
     if guard.isNever():
       return None
     return [{
-      'tensor': self._varTensor(var, ()),
+      'tensor': self._varTensor(Bit.variableOf(condition), ()),
       'version': version,
       'negated': not polarity,
-    } for var, version, polarity in guard.literals()]
+      **({'bit': condition.position} if isinstance(condition, Bit) else {}),
+    } for condition, version, polarity in guard.literals()]
 
   def create_Elementwise(self, term, result, arguments, condition, add, scalar, prefetchName, routineCache, gemm_cfg):
     dest = self._result(result, add, condition)
@@ -1757,8 +1830,10 @@ class ExportFactory(KernelFactory):
       'type': 'reduction',
       'result': dest,
       'args': args,
-      # how far the operand's indices go, in the order of its `indices`
-      'extents': [int(indices.indexSize(index)) for index in indices],
+      # how far the operand's indices go, in the order of its `indices`; the
+      # one that counts the members of a family stands for the chosen one
+      'extents': [int(indices.indexSize(index)) if index in indices else 1
+                  for index in args[0]['indices']],
       'condition': self._handleCondition(condition),
       'linear': {
         'alpha': self._scalarTensor(scalar),

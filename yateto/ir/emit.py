@@ -36,10 +36,12 @@ class CppEmitter:
   expression that was meant to be evaluated once.
   """
 
-  def __init__(self, cpp, routineCache=None, prefix=INDEX_PREFIX):
+  def __init__(self, cpp, routineCache=None, prefix=INDEX_PREFIX, conditionName=str):
+    """`conditionName`: what the code calls a condition that a guard reads."""
     self._cpp = cpp
     self._routineCache = routineCache
     self._prefix = prefix
+    self._conditionName = conditionName
     self._names = {}
     self._taken = [set()]
     self._counter = 0
@@ -146,7 +148,7 @@ class CppEmitter:
       # a guard around nothing is nothing to run, and deciding it is a read
       # of a value, which changes nothing by being left undone
       if len(op.region) > 0:
-        with self._cpp.If(f'({op.condition.ccode()})'):
+        with self._cpp.If(f'({op.condition.ccode(self._conditionName)})'):
           self._emitRegion(op.region, scoped=True)
       return
     if isinstance(op, Scope):

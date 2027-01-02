@@ -391,6 +391,11 @@ class DenseMemoryLayout(MemoryLayout):
     return DenseMemoryLayout(self._shape, self.bbox(), stride,
                              alignmentArch=self._alignmentArch)
 
+  def withoutLastAxis(self):
+    """The layout of what the tensor has at one position of its last axis."""
+    return DenseMemoryLayout(self._shape[:-1], BoundingBox(self._bbox[:-1]), self._stride[:-1],
+                             alignmentArch=self._alignmentArch)
+
   def address(self, entry):
     assert entry in self._bbox
     return sum((e - self._bbox[i].start) * self._stride[i] for i, e in enumerate(entry))

@@ -6,6 +6,7 @@ from yateto import Tensor
 from yateto.aspp import dense
 from yateto.controlflow.graph import Guard, LiveSet
 from yateto.description import IndexedTensorDescription
+from yateto.guard import Bit
 from yateto.memory import DenseMemoryLayout
 
 
@@ -222,3 +223,34 @@ class TestLiveSet:
         assert LiveSet({a: Guard.literal(b)}) == LiveSet({a: Guard.literal(b)})
         assert LiveSet({a: Guard.literal(b)}) != LiveSet({a: Guard.always()})
         assert LiveSet({a: Guard.always()}) != LiveSet({a: Guard.always(), b: Guard.always()})
+
+
+class TestBits:
+    """A bit of a number is a condition of its own, and the number what is read for it."""
+
+    @pytest.fixture
+    def low(self, abc):
+        return Guard.literal(Bit(abc[0], 0))
+
+    @pytest.fixture
+    def high(self, abc):
+        return Guard.literal(Bit(abc[0], 5))
+
+    def test_two_bits_of_a_number_say_nothing_of_each_other(self, low, high):
+        assert low != high
+        assert not low.implies(high)
+        assert (low & high).implies(low)
+        assert (low & high).implies(high)
+
+    def test_a_bit_is_set_or_not(self, low, high):
+        assert (low & low.negation()).isNever()
+        assert not (low & high.negation()).isNever()
+
+    def test_all_bits_are_read_from_the_number(self, abc, low, high):
+        a, b, _ = abc
+        assert (low & high).variables() == {a}
+        assert (low & Guard.literal(b)).variables() == {a, b}
+
+    def test_the_code_reads_the_bit(self, abc, low, high):
+        assert (high & Guard.literal(abc[1])).ccode() == '(((a[0] >> 5) & 1)) && (b[0])'
+        assert low.negation().ccode() == '(!((a[0] >> 0) & 1))'

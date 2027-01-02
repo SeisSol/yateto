@@ -88,7 +88,7 @@ class FindTensors(Visitor):
     # separately by ScalarsSet
     if node.tensor is None or node.tensor.temporary or node.tensor.isPassedByValue():
       return {}
-    return {node.name(): node.tensor}
+    return {tensor.name(): tensor for tensor in node.tensor.sources()}
 
 class UseDeviceLayouts(Visitor):
   """Marks every tensor an AST reads to be read as the device holds it.

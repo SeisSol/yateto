@@ -46,13 +46,13 @@ class Collector(ExportGenerator):
         pass
 
 
-def export(statements, target='gpu'):
+def export(statements, target='gpu', exporter=Collector):
     """Generate with an exporter installed for `target` and return it."""
     arch = useArchitectureIdentifiedBy('dhsw', 'dsm_86', 'cuda')
     collector = {}
 
     def make(a, attrs=None):
-        collector['it'] = Collector(a, attrs)
+        collector['it'] = exporter(a, attrs)
         return collector['it']
 
     generator = Generator(arch)
@@ -228,6 +228,74 @@ class TestExportedGuards:
         versions = {literal['version']
                     for op in collector.operations for literal in op['condition']}
         assert len(versions) == 2, 'the two values of `flag` must be distinguishable'
+
+
+class TestBitsOfANumber:
+    """One number can hold the conditions of many statements, each by a bit of it."""
+
+    class Newer(Collector):
+        INTERFACE_VERSION = ExportGenerator.BITS_VERSION
+
+    @pytest.fixture
+    def number(self):
+        return Tensor('number', (), datatype=Datatype.I32)
+
+    @staticmethod
+    def statements(tensors, number):
+        A, out = tensors['A'], tensors['out']
+        return [[yf.assignIf(yf.bit(number[''], 5), out['ij'], yf.sqrt(A['ij'])),
+                 yf.assignIf(yf.bit(number[''], 0), tensors['scalar'][''], yf.sum(A['ij'], 'ij'))]]
+
+    def test_a_literal_states_its_bit(self, tensors, number):
+        collector = export(self.statements(tensors, number), exporter=self.Newer)
+        literals = [literal for op in collector.operations for literal in op['condition']]
+        assert {literal['bit'] for literal in literals} == {0, 5}
+        for literal in literals:
+            assert set(literal) == {'tensor', 'version', 'negated', 'bit'}
+            assert literal['tensor']['name'] == 'number'
+        # one operand for all of them
+        [described] = [tensor for tensor in collector.tensors if tensor['name'] == 'number']
+        assert described['datatype'] == 'i32'
+        assert described['storage']['shape'] == []
+
+    def test_a_number_as_a_whole_has_no_bit(self, tensors, number):
+        collector = export([yf.assignIf(number[''], tensors['out']['ij'], yf.sqrt(tensors['A']['ij']))],
+                           exporter=self.Newer)
+        literals = [literal for op in collector.operations for literal in op['condition']]
+        assert literals
+        assert all('bit' not in literal for literal in literals)
+        assert collector.kernel['version'] == ExportGenerator.INTERFACE_VERSION
+
+    def test_a_bit_next_to_a_condition_that_is_none(self, tensors, number):
+        t = tensors
+        collector = export([[
+            yf.assignIf(yf.bit(number[''], 3), t['other'][''],
+                        yf.any(yf.greater(t['A']['ij'], t['B']['ij']), 'ij')),
+            yf.assignIf(t['other'][''], t['out']['ij'], yf.sqrt(t['A']['ij'])),
+        ]], exporter=self.Newer)
+        widest = max((op['condition'] for op in collector.operations), key=len)
+        assert {literal['tensor']['name']: literal.get('bit') for literal in widest} == {'number': 3, 'other': None}
+
+    def test_only_such_a_kernel_states_the_version_for_it(self, tensors, number):
+        """An exporter that speaks no newer version than the others need still gets the others."""
+        def versions(exporter):
+            sent = []
+
+            class Recorder(exporter):
+                def add_kernel(self, description):
+                    sent.append(description['version'])
+
+            arch = useArchitectureIdentifiedBy('dhsw', 'dsm_86', 'cuda')
+            generator = Generator(arch)
+            generator.add('plain', tensors['out']['ij'] <= yf.sqrt(tensors['A']['ij']), target='gpu')
+            generator.add('bits', self.statements(tensors, number)[0], target='gpu')
+            with tempfile.TemporaryDirectory() as out:
+                generator.generate(out, gemm_cfg=GeneratorCollection([]), routine_exporters={'gpu': Recorder})
+            return sent
+
+        assert versions(self.Newer) == [ExportGenerator.INTERFACE_VERSION, ExportGenerator.BITS_VERSION]
+        with pytest.raises(RuntimeError, match=r"bit of number .*That takes version 11"):
+            versions(Collector)
 
 
 class TestExportedScalars:
@@ -407,10 +475,16 @@ class TestExportedAttributes:
         assert 'attrs' not in described['Q']
         assert 'attrs' not in described['out']
 
-    def test_the_claim_is_the_only_difference(self):
+    def test_the_rest_of_the_last_block_reaches_it_as_a_number(self):
+        _, described = self._product({'padded': 32})
+        assert described['star']['attrs'] == {'padded': 32}
+        assert 'attrs' not in described['Q']
+
+    @pytest.mark.parametrize('attrs', [{'temporal': 'invariant'}, {'padded': 32}])
+    def test_the_claim_is_the_only_difference(self, attrs):
         # Including the version: ignoring it gets nothing wrong.
         plain, _ = self._product()
-        claimed, _ = self._product({'temporal': 'invariant'})
+        claimed, _ = self._product(attrs)
         for tensor in claimed['tensors']:
             tensor.pop('attrs', None)
         assert claimed == plain

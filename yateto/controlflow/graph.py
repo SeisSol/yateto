@@ -1,5 +1,5 @@
 from .. import ops
-from ..guard import Guard
+from ..guard import Bit, Guard
 from ..ir.core import Op
 from ..ir.tensor import mayFuseGroups
 

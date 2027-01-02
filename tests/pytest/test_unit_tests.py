@@ -15,7 +15,9 @@ import re
 import pytest
 
 from yateto import Generator, Scalar, Tensor, simpleParameterSpace, useArchitectureIdentifiedBy
+from yateto import functions as yf
 from yateto.gemm_configuration import GeneratorCollection
+from yateto.type import Datatype
 
 DOCTEST = 'test-kernel.cpp'
 CXXTEST = 'KernelTest.t.h'
@@ -71,6 +73,51 @@ class TestScalars:
         kernel = expression('kernel.cpp')
         assert 'weight(1)' in kernel and 'weight(2)' in kernel
         assert expression(DOCTEST) == re.sub(r'weight\((\d)\)', r'weight_\1', kernel)
+
+
+class TestConditions:
+    @staticmethod
+    def source(tmp_path, count):
+        """The test of a kernel with `count` statements, each under a condition of a family."""
+        g = Generator(useArchitectureIdentifiedBy('dhsw'))
+        A = Tensor('A', (4, 4))
+        statements = []
+        for i in range(count):
+            applies = Tensor(f'applies({i})', (), datatype=Datatype.BOOL)
+            statements.append(yf.assignIf(applies[''], Tensor(f'B({i})', (4, 4))['ij'], A['ij']))
+        g.add('copies', statements)
+        g.generate(str(tmp_path), gemm_cfg=GeneratorCollection([]))
+        return (tmp_path / DOCTEST).read_text()
+
+    def test_the_reference_reads_the_members_of_a_family(self, tmp_path):
+        """A kernel indexes the family, and its test has a variable for each member, whose value
+        depends on the case and which the test hands to the kernel."""
+        source = self.source(tmp_path, 3)
+        assert re.findall(r'if \(+(\w+)\[0\]\)+ \{', source) == [f'applies_{i}' for i in range(3)]
+        for i in range(3):
+            assert re.search(rf'\bbool applies_{i}\[1\]', source)
+            assert f'krnl.applies({i}) = applies_{i};' in source
+
+    @pytest.mark.parametrize('count, cases', [(1, 2), (3, 8), (4, 16), (7, 16)])
+    def test_every_condition_holds_in_some_cases_and_not_in_others(self, tmp_path, count, cases):
+        source = self.source(tmp_path, count)
+        assert f'_case < {cases}; ++_case' in source
+        bits = [int(bit) for bit in re.findall(r'\(_case >> (\d+)\) & 1', source)]
+        assert len(bits) == count
+        assert all(2 ** (bit + 1) <= cases for bit in bits)
+
+    def test_the_bits_of_a_number_are_set_one_by_one(self, tmp_path):
+        g = Generator(useArchitectureIdentifiedBy('dhsw'))
+        A, number = Tensor('A', (4, 4)), Tensor('number', (), datatype=Datatype.I64)
+        g.add('copies', [yf.assignIf(yf.bit(number[''], position), Tensor(f'B({i})', (4, 4))['ij'], A['ij'])
+                         for i, position in enumerate((0, 7, 40))])
+        g.generate(str(tmp_path), gemm_cfg=GeneratorCollection([]))
+        source = (tmp_path / DOCTEST).read_text()
+        assert '_case < 8; ++_case' in source
+        set_ = re.findall(r'static_cast<(\w+)>\(\(_case >> (\d+)\) & 1\) << (\d+)', source)
+        assert [(datatype, int(position)) for datatype, _, position in set_] == [
+            ('int64_t', 0), ('int64_t', 7), ('int64_t', 40)]
+        assert sorted(int(bit) for _, bit, _ in set_) == [0, 1, 2]
 
 
 class TestFrameworks:

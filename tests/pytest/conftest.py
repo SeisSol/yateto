@@ -108,9 +108,10 @@ def run_ast_pipeline(arch):
 
 @pytest.fixture
 def run_unit_tests(tmp_path):
-    """Generate kernels without GEMM tools, compile them, and run the unit
-    tests yateto generates for them, which compare what each of them computes
-    with plain loops over its formula.  Returns the code of the kernels.
+    """Generate kernels, compile them, and run the unit tests yateto generates
+    for them, which compare what each of them computes with plain loops over
+    its formula.  Returns the code of the kernels.  There are no GEMM tools but
+    those given as ``tools``, whose routines may need ``flags`` to compile.
     The options are those of ``Generator.generate``.
     """
     import pathlib
@@ -124,13 +125,14 @@ def run_unit_tests(tmp_path):
     if shutil.which('c++') is None:
         pytest.skip('needs a C++ compiler')
 
-    def _run(kernels, arch='dhsw', **options):
+    def _run(kernels, arch='dhsw', tools=(), flags=(), **options):
         out = tmp_path / 'gen'
         (out / 'cxxtest').mkdir(parents=True)
-        generator = Generator(useArchitectureIdentifiedBy(arch))
+        host = useArchitectureIdentifiedBy(arch)
+        generator = Generator(host)
         for name, kernel in kernels.items():
             generator.add(name, kernel)
-        generator.generate(str(out), gemm_cfg=GeneratorCollection([]), **options)
+        generator.generate(str(out), gemm_cfg=GeneratorCollection([tool(host) for tool in tools]), **options)
         (out / 'cxxtest' / 'TestSuite.h').write_text("""
 #pragma once
 #include <cstdio>
@@ -151,7 +153,7 @@ int main() {{
 """)
         include = pathlib.Path(__file__).resolve().parents[2] / 'include'
         sources = [str(out / name) for name in ('init.cpp', 'tensor.cpp', 'kernel.cpp', 'pool.cpp', 'subroutine.cpp')]
-        built = subprocess.run(['c++', '-std=c++17', '-O1', '-fopenmp-simd', f'-I{include}', f'-I{out}',
+        built = subprocess.run(['c++', '-std=c++17', '-O1', '-fopenmp-simd', *flags, f'-I{include}', f'-I{out}',
                                 str(tmp_path / 'main.cpp'), *sources, '-o', str(tmp_path / 'run')],
                                capture_output=True, text=True)
         assert built.returncode == 0, built.stderr[-3000:]

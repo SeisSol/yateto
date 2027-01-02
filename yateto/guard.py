@@ -127,8 +127,11 @@ class Guard:
     printvar = lambda var: f'{var}' if var.isPassedByValue() \
                            else f'{var}[{var.memoryLayout.addressString(Indices())}]'
     formatlit = lambda var, polarity: printvar(var) if polarity else f'!{printvar(var)}'
+    # In the order in which the literals were joined: a condition that is computed
+    # under another one stands behind it (see visit_Assign), so that nobody reads
+    # it where it holds no value.
     return ' && '.join(f'({formatlit(var, polarity)})'
-                       for var, _, polarity in self.literals())
+                       for (var, _), polarity in self._literals.items())
 
   def __repr__(self):
     if self.isAlways():

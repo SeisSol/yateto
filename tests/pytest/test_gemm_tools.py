@@ -81,6 +81,19 @@ class TestEntriesOutsideTheGemm:
         assert '* B[0 + 0];' in kernel
         assert '* B[0 + 2];' in kernel
 
+    def test_the_operations_are_those_inside_the_product(self, tmp_path, monkeypatch):
+        """The routine steps over the value in row 3."""
+        monkeypatch.setattr(PSpaMM, 'tiny', lambda self, *product: False)
+        arch = useArchitectureIdentifiedBy('dskx')
+        A, B, C = operands()
+        g = Generator(arch)
+        g.add('k', C['ij'] <= A['ik'] * B['kj'])
+        cache = GlobalRoutineCache()
+        g.generate(outputDir=str(tmp_path), gemm_cfg=GeneratorCollection([PSpaMM(arch)]), routine_cache=cache)
+
+        assert [name for name, _ in cache.cache.routines() if name.startswith('pspamm_bsparse_')]
+        assert f'HardwareFlops = {2 * 8 * 2};' in (tmp_path / 'kernel.h').read_text()
+
     def test_an_operand_without_entries_outside_goes_to_libxsmm(self, tmp_path):
         routines, kernel = generate(tmp_path, outside=False)
 

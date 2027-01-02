@@ -135,8 +135,9 @@ class AST2ControlFlow(Visitor):
     if isinstance(node.condition(), Node):
       conditionVar = self.visit(node[2])
       version = self._version[conditionVar.name]
-      myGuard = Guard.literal(conditionVar, version) \
-                & self._definitionGuard.get((conditionVar.name, version), Guard.always())
+      # (the order is the one in which the conditions are read, see Guard.ccode)
+      myGuard = self._definitionGuard.get((conditionVar.name, version), Guard.always()) \
+                & Guard.literal(conditionVar, version)
     else:
       myGuard = Guard.coerce(node.condition())
 

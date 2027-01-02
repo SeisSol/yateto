@@ -222,6 +222,11 @@ def runsAVX2():
 
 
 class TestTheRoutine:
+    @pytest.fixture(autouse=True)
+    def for_tiny_products_too(self, monkeypatch):
+        """Whose loops are left to the compiler otherwise."""
+        monkeypatch.setattr(PSpaMM, 'tiny', lambda self, *product: False)
+
     def test_carries_the_values(self, tmp_path):
         bakingPspamm()
         code, _ = generate(tmp_path / 'out', [csc(elementwise())])

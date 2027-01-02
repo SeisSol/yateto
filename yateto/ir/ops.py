@@ -242,6 +242,11 @@ class Fold(ValueOp):
     self.operation = operation
     self.region = region if region is not None else Region()
     self.materialize = True
+    #: Ask for `#pragma omp simd` on the loop, which takes the contributions in
+    #: another order.
+    self.simd = False
+    #: The datatype of the running value, where it is not that of the result.
+    self.running = None
 
   def yielded(self):
     """The value one step of the index contributes."""

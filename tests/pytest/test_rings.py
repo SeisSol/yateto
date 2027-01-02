@@ -186,7 +186,7 @@ class TestGeneratedRings:
         t = tensors
         code = self.emit(arch, [t['CB']['ij'] <= yf.any(
             yf.bitwise_and(t['AB']['ik'], t['BB']['kj']), 'k')])
-        assert '_acc = false' in code
+        assert '_acc = static_cast<int8_t>(0LL);' in code
         assert '|' in code and '&' in code
 
     def test_the_tropical_semiring_starts_from_infinity(self, arch, tensors):

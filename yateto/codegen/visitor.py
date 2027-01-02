@@ -145,6 +145,7 @@ class KernelGenerator(object):
     if factory.optimizes():
       ir.fuseLoops(region)
       ir.scalarize(region)
+      ir.widenMasks(region)
     if self.trace:
       self._writeTrace(cpp, statements, ir.dump(region))
     datatypes = {name: buffer.datatype

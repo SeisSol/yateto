@@ -23,6 +23,7 @@ from .dump import dump
 from .core import Buffer, Builder, Entries, Op, Region, ValueOp
 from .emit import INDEX_PREFIX, CppEmitter
 from .fusion import fuseLoops
+from .masks import widenMasks
 from .scalarize import buffers, scalarize
 from .storage import assign
 from .ops import (Arith, Call, Const, Fold, If, Load, Loop, Memset, Pointer,

@@ -185,6 +185,16 @@ class TestEmittedCode:
         assert 'if (' in code
         assert 'flag[0]' in code
 
+    def test_a_condition_is_not_read_where_it_was_not_computed(self, arch, tensors):
+        t = tensors
+        # (the names are not in the order in which the conditions are decided)
+        code = self.emit(arch, [[
+            yf.assignIf(t['other'][''], t['inner'][''],
+                        yf.all(yf.greater(t['Z']['ij'], t['Y']['ij']), 'ij')),
+            yf.assignIf(t['inner'][''], t['o1']['ij'], yf.sqrt(t['Z']['ij'])),
+        ]])
+        assert '(other[0]) && (inner[0])' in code
+
     def test_every_statement_of_a_guarded_assignment_is_inside_an_if(self, arch, tensors):
         t = tensors
         code = self.emit(arch, [[

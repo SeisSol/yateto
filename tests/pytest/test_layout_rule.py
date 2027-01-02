@@ -320,9 +320,17 @@ class TestTheHostKernelsChooseTheirTools:
     assert not [name for name in routines if name.startswith('libxsmm')]
     assert [name for name in routines if name.startswith('pspamm')]
 
-  def test_and_the_generic_code_on_avx2(self, tmp_path):
-    # PSpaMM is asked for aligned operands on AVX2, which these are not
+  def test_and_the_generic_code_on_avx2(self, tmp_path, monkeypatch):
+    # a PSpaMM that does not say more is asked for aligned operands on AVX2,
+    # which these are not
+    monkeypatch.setattr(PSpaMM, 'capabilities', lambda self: {})
     assert self._routines(tmp_path, 'hsw', 20) == []
+
+  def test_or_pspamm_where_it_takes_operands_that_lie_anywhere(self, tmp_path):
+    if not PSpaMM(_arch(host='hsw')).anyRows():
+      pytest.skip('needs a PSpaMM that says so')
+    routines = self._routines(tmp_path, 'hsw', 20)
+    assert [name for name in routines if name.startswith('pspamm')]
 
   def test_an_operand_aligned_for_the_host_still_goes_to_libxsmm(self, tmp_path):
     routines = self._routines(tmp_path, 'hsw', 56)
